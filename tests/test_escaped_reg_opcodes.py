@@ -130,6 +130,35 @@ class EscapedRegisterOpcodeTests(unittest.TestCase):
         # 100 / 10 = 10 remainder 0 -> 0x000A, upper half preserved.
         self.assertEqual(after.regs[5], 0x00AA_000A)
 
+    def test_escaped_div_by_zero_advances_pc_by_the_instruction_length(self) -> None:
+        """`div IX,0` = `C7 F0 0A 00`, 4 bytes. The zero-divisor path counted the
+        escape byte twice (`L(so + 1 + nb)`: `so` already includes it, and L() adds
+        it again) and left PC one byte too far, so the next instruction was decoded
+        one byte late. Found 2026-11-28 by the opspace sweep. The word form
+        `D7 F0 0A 00 00` (5 bytes) had the same fault."""
+        for code in (b"\xC7\xF0\x0A\x00", b"\xC7\xF0\x0B\x00", b"\xD7\xF0\x0A\x00\x00"):
+            with self.subTest(code=code.hex()):
+                after = self._run_one(code, {4: 0x0000_1234})
+                self.assertEqual(after.pc, ENTRY + len(code))
+
+    def test_minc_with_an_undocumented_modulus_stops_as_silicon_undefined(self) -> None:
+        """MINC/MDEC carry `# - step`, and `#` must be a power of two from 2*step to
+        0x8000. Anything else is undefined on silicon: the core must stop and say so
+        (as the reference does), not report "not ported", and not run # = 1 or
+        # = 0x10000, which it used to."""
+        for code in (b"\xD9\x38\x00\x00",      # minc1: # = 1
+                     b"\xD9\x38\xFF\xFF",      # minc1: # = 0x10000
+                     b"\xD9\x39\x05\x00"):     # minc2: # = 7
+            with self.subTest(code=code.hex()):
+                with native.NativeMachine(_rom(code)) as m:
+                    m.reset(bios_handoff=True)
+                    cpu = m.cpu()
+                    cpu.pc = ENTRY
+                    m.set_cpu(cpu)
+                    summary, _ = m.run(1)
+                    self.assertEqual(native.status_name(summary.stop_status), "silicon-undefined")
+                    self.assertEqual(m.cpu().pc, ENTRY, "it must stop WHERE IT IS")
+
     def test_escaped_link_targets_the_RCODE_register_not_XSP(self) -> None:
         """`link XWA3,4` must link XWA3 -- found by AUDIT, not by a game breaking.
 

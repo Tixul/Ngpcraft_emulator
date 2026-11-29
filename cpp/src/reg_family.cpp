@@ -140,6 +140,7 @@ void wr_rcode(ngpc_cpu_t& c, uint8_t code, uint8_t sz, uint32_t val) {
 }
 
 void store(Machine& m, ngpc_record_t* rec, uint32_t addr, uint32_t value, uint8_t size);
+void record_read(ngpc_record_t* rec, uint32_t addr, uint32_t value, uint8_t sz);   // mem_family.cpp
 bool eval_cc(const ngpc_cpu_t& c, unsigned cc);
 
 /* Rotate / shift. Toshiba group (8): S and Z from the result, H = 0, V = PARITY,
@@ -456,7 +457,12 @@ bool exec_reg_family(Machine& m, ngpc_record_t* rec, uint8_t op, uint32_t pc,
                           : packed;
                 c.flags = uint8_t(c.flags | RF_V);
                 out_cycles = is_signed ? (sz == 0 ? 18 : 26) : (sz == 0 ? 15 : 23);
-                out_len = L(uint8_t(so + 1 + (sz == 0 ? 1 : sz == 1 ? 2 : 4)));
+                /* L(2) + immediate, like the non-zero path below. This used to be
+                 * `L(so + 1 + nb)`: `so` already counts the escape byte and L() adds
+                 * it again, so `div IX,0` (c7 f0 0a 00) advanced PC by 5, not 4, and
+                 * the next instruction was decoded one byte late. Short forms were
+                 * right (so = 1). Opspace sweep, 2026-11-28. */
+                out_len = uint8_t(L(2) + nb);
                 return true;
             }
             uint32_t q, rem;
@@ -692,6 +698,37 @@ bool exec_reg_family(Machine& m, ngpc_record_t* rec, uint8_t op, uint32_t pc,
         return false;   // unreachable: every sub in range is handled above
     }
 
+    /* --- MULA rr : multiply and accumulate ------------------------------------
+     * `D8 + r : 19`, 2 bytes, state 19. Toshiba: rr <- rr + (XDE) x (XHL), then
+     * XHL <- XHL - 2. Both memory operands are SIGNED 16-bit words, rr is the
+     * 32-bit register r. Flags: S Z from the result, V = signed 32-bit overflow,
+     * H N C unchanged. If rr is XHL, the decrement applies to the new sum (the
+     * datasheet's order). Ported from the reference (`_try_execute_prefixed_mula`),
+     * which runs only this short form: the escape form `D7 rcode 19` is refused on
+     * both sides until it is settled. Opspace sweep, 2026-11-28. */
+    if (sub == 0x19 && !escape && sz == 1) {
+        auto rd_w16 = [&](uint32_t a) -> int32_t {
+            a &= kAddrMask;
+            m.charge_data_access(a);
+            const uint32_t v = uint32_t(m.read8(a)) | (uint32_t(m.read8(a + 1)) << 8);
+            record_read(rec, a, v, 1);
+            return int32_t(int16_t(uint16_t(v)));
+        };
+        const int32_t left  = rd_w16(c.regs[NGPC_XDE]);
+        const int32_t right = rd_w16(c.regs[NGPC_XHL]);
+        const int64_t sum = int64_t(int32_t(c.regs[r])) + int64_t(left) * int64_t(right);
+        const uint32_t res = uint32_t(uint64_t(sum) & 0xFFFFFFFFu);
+        c.regs[r] = res;
+        c.regs[NGPC_XHL] -= 2;
+        uint8_t f = uint8_t(c.flags & ~(RF_S | RF_Z | RF_V));
+        if (res & 0x80000000u) f |= RF_S;
+        if (res == 0) f |= RF_Z;
+        if (sum != int64_t(int32_t(res))) f |= RF_V;
+        c.flags = f;
+        out_len = 2; out_cycles = 19;
+        return true;
+    }
+
     /* --- MINC / MDEC : modulo increment / decrement ---------------------------
      * Toshiba list (4). WORD ONLY. The immediate carried in the instruction is
      * NOT the modulus: it is `modulus - step`. Length 4, no flags.
@@ -712,7 +749,15 @@ bool exec_reg_family(Machine& m, ngpc_record_t* rec, uint8_t op, uint32_t pc,
         const uint32_t enc = uint32_t(m.read8(pc + L(2))) |
                              (uint32_t(m.read8(pc + L(3))) << 8);      // # - step
         const uint32_t modulus = enc + step;
-        if (modulus == 0 || (modulus & (modulus - 1)) != 0) return false;   // "# = 2**n"
+        /* "# = 2**n" with 1/2/3 <= n <= 15 for step 1/2/4: so a power of two from
+         * 2*step to 0x8000. Anything else is UNDEFINED on silicon -- stop and say
+         * so, as the reference does (status silicon-undefined). This used to
+         * return false (reported as "not ported") and accepted # = 1 and
+         * # = 0x10000, which the reference refuses. Opspace sweep, 2026-11-28. */
+        if (modulus < 2 * step || modulus > 0x8000u || (modulus & (modulus - 1)) != 0) {
+            m.pending_status = NGPC_SILICON_UNDEFINED;
+            return true;
+        }
 
         const uint32_t v = rv & 0xFFFFu;
         uint32_t res;

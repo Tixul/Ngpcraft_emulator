@@ -625,6 +625,41 @@ static bool exec_source(Machine& m, ngpc_record_t* rec, uint32_t pc,
         return true;
     }
 
+    /* RLD / RRD  A,(mem)   (sub 0x06 / 0x07).  BYTE ONLY, state 12.
+     * A nibble rotate between A's low nibble and the memory byte; A's high nibble
+     * is kept:
+     *      RLD:  mem <- (mem << 4) | A.lo     A.lo <- mem.hi
+     *      RRD:  mem <- (A.lo << 4) | mem.hi  A.lo <- mem.lo
+     * Flags: S Z from the NEW A, H = 0, V = parity of A, N = 0, C unchanged --
+     * the reference (core/execute.py, "RLD / RRD") already ran it this way; this
+     * core refused it, and Biomotor Unitron stops at `82 06` (0x213E9E) without it.
+     * Found 2026-11-28 by the opspace sweep (tools/crible_opspace.py): all 930 forms. */
+    if (sub == 0x06 || sub == 0x07) {
+        if (sz != 0) return false;
+        const uint32_t mv = load_sized(m, e.addr, 0) & 0xFFu;
+        record_read(rec, e.addr, mv, 0);
+        commit_wb();
+        const uint32_t a = c.regs[NGPC_XWA] & 0xFFu;          // A = low byte of XWA
+        uint32_t new_mem, new_a;
+        if (sub == 0x06) {
+            new_mem = ((mv << 4) | (a & 0x0Fu)) & 0xFFu;
+            new_a   = (a & 0xF0u) | (mv >> 4);
+        } else {
+            new_mem = ((a & 0x0Fu) << 4) | (mv >> 4);
+            new_a   = (a & 0xF0u) | (mv & 0x0Fu);
+        }
+        store(m, rec, e.addr, new_mem, 1);
+        c.regs[NGPC_XWA] = (c.regs[NGPC_XWA] & ~0xFFu) | new_a;
+        uint8_t f = 0;
+        if (new_a & 0x80u) f |= F_S;
+        if (new_a == 0)    f |= F_Z;
+        if (alu_even_parity(new_a, 8)) f |= F_V;
+        c.flags = uint8_t((c.flags & ~(F_S | F_Z | F_H | F_V | F_N)) | f);   // C kept
+        out_len = uint8_t(e.len + 1);
+        out_cycles = uint16_t(12 + e.extra);
+        return true;
+    }
+
     /* LD (nn),(mem)   (sub 0x19) -- memory-to-memory, the destination given as a
      * 16-bit absolute. `80 + zz + mem : 19 : #16`, state 8, byte and word only. */
     if (sub == 0x19) {

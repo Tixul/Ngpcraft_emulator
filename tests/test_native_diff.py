@@ -194,6 +194,15 @@ def _ported() -> list[str]:
     for sub in (0x28, 0x29, 0x2A, 0x2B, 0x2C):   # ...and with the bit number in A
         ops += [f"c9{sub:02x}", f"d9{sub:02x}"]
 
+    # --- found by the opspace sweep, 2026-11-28 (tools/crible_opspace.py): the
+    # reference executed these, the native core refused them or got the length wrong.
+    ops += ["8006", "8007", "8306", "8b0406", "c05006", "c05007"]   # RLD / RRD A,(mem)
+    ops += [f"{0xD8 + r:02x}19" for r in range(8)]                 # MULA rr (XHL too)
+    ops += ["16"]                                                    # EX F,F'
+    ops += ["f70020005500", "f70050000100"]                          # LDX (#8),#
+    # (The same sweep's length fault on `div IX,0` -- C7 rcode 0A 00 -- is pinned in
+    # test_escaped_reg_opcodes.py: the reference does not decode the escape form,
+    # so this gate cannot judge it.)
     return ops
 
 

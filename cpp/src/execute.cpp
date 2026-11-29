@@ -417,6 +417,32 @@ uint8_t step(Machine& m, ngpc_record_t* rec) {
             finish(rec, m, pc, 1, 3, 1u << NGPC_XSP);
             return NGPC_OK;
         }
+        /* ex F,F' (0x16) -- 1 byte, state 2: swap the visible flags with the shadow
+         * set. The reference has it (core/execute.py `_try_execute_ex_ff`, EX_FF_CYCLES);
+         * this core refused it until the opspace sweep of 2026-11-28. */
+        case 0x16: {
+            const uint8_t f = c.flags;
+            c.flags = c.alt_flags;
+            c.alt_flags = f;
+            c.pc = (pc + 1) & kAddrMask;
+            finish(rec, m, pc, 1, 2, 0);
+            return NGPC_OK;
+        }
+
+        /* ldx (#8), # (0xF7) -- `F7 : 00 : #8 : 00 : # : 00`, 6 bytes, state 8.
+         * Toshiba's 16-bit-bus form of `ld (#8),#`: every other byte is filler. Only
+         * the effect is modelled, as in the reference (`_try_execute_ldx_direct`,
+         * LDX_CYCLES): the byte # is stored at the I/O-page address #8. The filler
+         * bytes are not checked, there either. Opspace sweep, 2026-11-28. */
+        case 0xF7: {
+            const uint32_t addr = m.read8(pc + 2);       // I/O page, zero-extended
+            const uint8_t  imm  = m.read8(pc + 4);
+            c.pc = (pc + 6) & kAddrMask;
+            store(m, rec, addr, imm, 1);
+            finish(rec, m, pc, 6, 8, 0);
+            return NGPC_OK;
+        }
+
         case 0x15: case 0x19: {                         // pop A / pop F
             const uint8_t v = m.read8(c.regs[NGPC_XSP]);
             c.regs[NGPC_XSP] += 1;
