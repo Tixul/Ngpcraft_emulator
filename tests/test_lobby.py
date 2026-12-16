@@ -481,3 +481,66 @@ def test_a_virtual_network_address_is_offered_first():
         socket.getaddrinfo = real
     assert got[0] == "100.101.102.103", got
     assert "10.0.0.5" not in got and not any(g.startswith("127.") for g in got)
+
+
+# --------------------------------------------------------------------------
+# ⛔ UN FIL DE FOND QUI EMETTAIT UN SIGNAL QT A TUE LE JOB macOS (2026-12-17)
+#
+# La resolution du nom du PC met ~35 s sur le runner macOS ; le module de tests finissait,
+# son QApplication etait demonte, et l'emission tardive tombait dans un Qt a moitie
+# detruit : `Segmentation fault: 11`. Le fil ne touche plus Qt : il remplit une boite,
+# un minuteur de la fiche la releve.
+
+def test_a_probe_result_reaches_its_owner_in_the_qt_thread(app):
+    import threading
+    from PyQt6.QtCore import QObject
+    import ngpc_lobby
+
+    owner = QObject()
+    got = []
+    ngpc_lobby._off_qt_thread(owner, lambda: [threading.current_thread().name],
+                              lambda r: got.append((r, threading.current_thread())))
+    assert _wait(app, lambda: got), "the result must be delivered"
+    (result, thread), = got
+    assert thread is threading.main_thread(), "the slot runs in the Qt thread"
+    assert result != [threading.main_thread().name], "the work ran off the Qt thread"
+
+
+def test_a_late_probe_result_falls_on_nobody_once_its_owner_is_gone(app):
+    import threading
+    from PyQt6 import sip
+    from PyQt6.QtCore import QObject
+    import ngpc_lobby
+
+    release = threading.Event()
+    finished = threading.Event()
+    got = []
+
+    def slow():
+        release.wait(5)
+        finished.set()
+        return ["10.0.0.9"]
+
+    owner = QObject()
+    ngpc_lobby._off_qt_thread(owner, slow, got.append)
+    sip.delete(owner)                      # the card closes before the answer
+    release.set()
+    assert finished.wait(5)
+    app.processEvents()
+    time.sleep(0.3)
+    app.processEvents()
+    assert got == [], "nobody is left to tell, and nothing crashes"
+
+
+def test_a_failing_probe_delivers_nothing(app):
+    from PyQt6.QtCore import QObject
+    import ngpc_lobby
+
+    def boom():
+        raise OSError("no network")
+
+    owner = QObject()
+    got = []
+    ngpc_lobby._off_qt_thread(owner, boom, got.append)
+    _wait(app, lambda: got, timeout=0.5)
+    assert got == []

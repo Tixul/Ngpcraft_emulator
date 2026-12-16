@@ -83,48 +83,62 @@ def _public_ip(timeout: float = 4.0) -> str:
     return ""
 
 
-class _PublicIPProbe(QObject):
-    """Ou arrive la reponse de `_public_ip()`. UN SEUL pour toute la session.
+def _off_qt_thread(owner: QObject, work, slot) -> None:
+    """Run `work()` in a daemon Python thread; `slot(result)` is called later IN THE QT
+    THREAD, by a timer that belongs to `owner`. The worker never touches Qt.
 
-    ⛔ C'ETAIT UN QThread ENFANT DE LA FICHE, ET IL TUAIT LE PROCESSUS. La recherche
-    interroge jusqu'a trois services, 4 s chacun. Si la fiche est detruite avant la
-    reponse (fenetre fermee, application qui quitte, test qui demonte son `Shell`), Qt
-    detruit avec elle un QThread encore dans `urlopen` -- mort nette, sans trace. Sur le
-    runner Windows de la CI, ou ces services repondent lentement, la suite mourait a
-    ~65 % dans `test_closing_the_address_card_keeps_the_host_listening`; Linux et macOS
-    avaient leur reponse avant le demontage. Reproduit en local en ralentissant
-    `_public_ip` a 3 s.
-
-    Le travail reseau part donc dans un fil Python `daemon` qui n'appartient a aucun
-    widget (rien a detruire sous lui, et il ne retient pas la sortie). Il ne touche
-    qu'a cet objet-ci, qui vit autant que le module: jamais detruit sous un fil qui
-    emet. La fiche s'y branche par un vrai slot Qt, que Qt debranche seul quand la
-    fiche disparait -- une reponse tardive ne tombe alors sur personne.
+    ⛔ HISTORY OF THIS HELPER -- two ways it killed the process.
+    1. It was a QThread child of the host card. `_public_ip` asks up to three services,
+       4 s each; when the card was destroyed first (window closed, app quitting, a test
+       tearing its `Shell` down), Qt destroyed a QThread still inside `urlopen`: instant
+       death, no trace (Windows CI, ~65 % into the suite, 2026-10).
+    2. Then a daemon thread that EMITTED a signal on a module-wide QObject hub. Resolving
+       the PC's name (`_other_local_ips`) goes through mDNS on macOS and took ~35 s on
+       the CI runner; meanwhile the test module ended, its QApplication was torn down
+       and the next module built a new one. The late emit then went into a dead Qt
+       world: `Segmentation fault: 11` in the macOS job, in whatever test was running
+       (test_lobby, 2026-12-17). Catching RuntimeError cannot help: nothing is "deleted"
+       yet while the application is half gone.
+    Now the worker only fills a Python list. The owner's timer looks at it every 100 ms;
+    when the owner dies, its timer dies with it and a late result falls on nobody.
+    A failing `work()` delivers nothing, as before.
     """
-    got = pyqtSignal(str)
-    others = pyqtSignal(list)       # `_other_local_ips`, meme regle (voir plus bas)
-
-
-_probe_hub: _PublicIPProbe | None = None
-
-
-def _hub() -> _PublicIPProbe:
-    global _probe_hub
-    if _probe_hub is None:
-        _probe_hub = _PublicIPProbe()          # cree dans le fil principal, sans parent
-    return _probe_hub
-
-
-def _start_public_ip_probe(slot) -> None:
-    """Lance la recherche d'IP publique; `slot` recoit la reponse dans le fil Qt."""
     import threading
-    hub = _hub()
-    hub.got.connect(slot)
-    threading.Thread(target=lambda: hub.got.emit(_public_ip()),
-                     name="public-ip", daemon=True).start()
+    from PyQt6.QtCore import QTimer
+
+    box: list = []
+
+    def run() -> None:
+        try:
+            box.append(work())
+        except Exception:
+            box.append(_NOTHING)
+
+    timer = QTimer(owner)
+    timer.setInterval(100)
+
+    def poll() -> None:
+        if not box:
+            return
+        timer.stop()
+        timer.deleteLater()
+        if box[0] is not _NOTHING:
+            slot(box[0])
+
+    timer.timeout.connect(poll)
+    timer.start()
+    threading.Thread(target=run, name=getattr(work, "__name__", "probe"), daemon=True).start()
 
 
-def _start_other_ips_probe(primary: str, slot) -> None:
+_NOTHING = object()
+
+
+def _start_public_ip_probe(owner: QObject, slot) -> None:
+    """Lance la recherche d'IP publique; `slot` recoit la reponse dans le fil Qt."""
+    _off_qt_thread(owner, lambda: _public_ip(), slot)
+
+
+def _start_other_ips_probe(owner: QObject, primary: str, slot) -> None:
     """`_other_local_ips(primary)` hors du fil Qt; `slot` recoit la liste dans le fil Qt.
 
     ⛔ RESOUDRE LE NOM DU PC PEUT BLOQUER 30 s, et dans le fil Qt cela gelait l'hote.
@@ -136,11 +150,7 @@ def _start_other_ips_probe(primary: str, slot) -> None:
     test_robot.py, run CI du 2026-10-22: `mirror_no_hello` cote join, `connected` 35 s
     apres `connect_start` cote hote.
     """
-    import threading
-    hub = _hub()
-    hub.others.connect(slot)
-    threading.Thread(target=lambda: hub.others.emit(_other_local_ips(primary)),
-                     name="local-ips", daemon=True).start()
+    _off_qt_thread(owner, lambda: _other_local_ips(primary), slot)
 
 
 class HostInfoDialog(QDialog):
@@ -203,8 +213,8 @@ class HostInfoDialog(QDialog):
         close.clicked.connect(self.accept)
         v.addWidget(close)
 
-        _start_public_ip_probe(self._on_public_ip)
-        _start_other_ips_probe(lan, self._on_other_ips)
+        _start_public_ip_probe(self, self._on_public_ip)
+        _start_other_ips_probe(self, lan, self._on_other_ips)
 
     def _t(self, key: str) -> str:
         return cfg.tr(self._lang, key)
