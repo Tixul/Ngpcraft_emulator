@@ -19,6 +19,7 @@ exactly one implementation of the machine.
 from __future__ import annotations
 
 import ctypes
+import os
 import sys
 from ctypes import (
     POINTER,
@@ -116,6 +117,10 @@ if getattr(sys, "frozen", False):
     _DEFAULT_DLL = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent)) / "cpp" / "build" / _DLL_NAME
 else:
     _DEFAULT_DLL = Path(__file__).resolve().parent.parent / "cpp" / "build" / _DLL_NAME
+# A build kept apart from cpp/build (which other sessions may be using as their
+# reference): NGPCRAFT_CORE_DLL=<path to ngpc_core.dll>. Unset = the line above.
+if os.environ.get("NGPCRAFT_CORE_DLL"):
+    _DEFAULT_DLL = Path(os.environ["NGPCRAFT_CORE_DLL"])
 
 
 class NativeCoreUnavailable(RuntimeError):
@@ -131,7 +136,8 @@ class CpuState(Structure):
         ("alt_flags", c_uint8),
         ("iff_level", c_uint8),
         ("rfp", c_uint8),
-        ("_pad", c_uint8 * 2),
+        ("halted", c_uint8),          # 1 = parked on a HALT (CPU-708)
+        ("pc_hi", c_uint8),           # PC bits 24-31, kept by the 900/H (CPU-213)
         ("banks", (c_uint32 * NREG) * 4),
         ("cregs", c_uint32 * 64),
     ]
@@ -268,7 +274,7 @@ class AuxState(Structure):
         ("dac_left", c_uint8), ("dac_right", c_uint8),
         ("apu_main_residue", c_uint32),
         ("apu_step_fp", c_uint32),
-        ("_pad1", c_uint32),
+        ("wd_vint", c_uint32),     # watchdog counter (0-21), Vint raised (30), watchdog off (31)
         ("apu_chip_residue", c_uint64),
         # the timers that pace the sound CPU, and the pending-interrupt mask
         ("timer_count", c_uint32 * 4),

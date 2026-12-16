@@ -1,6 +1,7 @@
 {
-  "database_version": "2026-07-12.v13",
+  "database_version": "2026-12-15.v14",
   "changelog": [
+    "2026-12-15.v14: `cpu.link_xiy_large_frame` RETIRED -- console ROM hw_test_link_xiy shows `link XIY,dd` matches Toshiba exactly for dd = -8/0/+4/+8 (the old 'N >= 5 broken' was a positive frame size folding the stack onto the saved XIY). The decoder warning `!BROKEN LINK XIY` is removed with it. `cpu.d8_df_register_to_register` text corrected: its only stopped block, 0xB8..0xBF, is `EX R,r` (Toshiba map), and F8..FF (shift by A) was never broken; the block is kept only as the stop-machinery test fixture, migration pending.",
     "2026-07-12.v13: `cpu.d0_d7_non_immediate` RETIRED. It was a MIS-DIAGNOSIS from the start (hardware said so on 2026-07-03: the flashed hw_test_d0 ROM proved `D0 89` merely consumes operand bytes and mis-aligns -- it does NOT hang), and the matcher outlived the retraction by nine days because narrowing a silicon-broken claim felt like a decision that needed making. It did not; the evidence had already made it. 0xD0..0xD7 is the WORD MEMORY-addressing family, the mirror of 0xC0..0xC7 for bytes. The matcher's whole premise -- that raw[1] is a SUB-OPCODE it can safe-list -- is false for a memory family, where raw[1] is an ADDRESS byte: `addw (0x50),WA` is `D0 50 88`, and the `0x50` it was inspecting is the address 0x50. So it was intercepting ordinary, correctly-decoded, correctly-executed memory instructions and calling them broken silicon. It was stopping three commercial ROMs dead in the trace-equivalence gate. THE ACTIONABLE GUARD SURVIVES, and it belongs to the TOOLCHAIN, not the emulator: never emit a word-REGISTER op with a 0xD0..0xD7 prefix -- that is D8..DF (word reg-direct) or E8..EF (long). The 2026-05-20 hardware crash is fully explained by that mis-encode. The retired entry's sources and hw_validation_history are preserved below under `retired_entries` so the reasoning is not lost.",
     "2026-07-08.v12: HW-RESOLVED (BYTE r+r). Flashed test ROM `hw_test_bytediv` on a real NGPC proved `div A, C` (`CB 51`, byte mul/div r+r pocket, C8..CF prefix = byte reg-reg, C-source, sub-op 0x50 div) EXECUTES cleanly and is CORRECT (WA before 0x1F64=8036, C=0x64=100, WA after 0x2450 = quotient 80=0x50 in A (low byte), remainder 36=0x24 in W (high byte)). The BYTE `mul/muls/div/divs` register-to-register pocket (C8..CF prefix, sub-op 0x40..0x5F) is therefore NOT silicon-broken -- the byte r+r ALU mirror of the word D9 50 result (v11). This confirms the USER_MANUAL §12.1 quote's own carve-out (`byte r+r (C8..CF) ... are safe; word/long r+r = broken`): all THREE reg-reg sizes are now HW-cleared for the mul/div pocket -- byte C8..CF (this entry), word D8..DF (v11), long E8..EF (already executed). The executor `_try_execute_prefixed_byte_muldiv` already produced the correct result (verified `CB 51` WA=0x1F64,C=0x64 -> XWA=0x00002450, status=executed, not intercepted by any matcher -- no C8..CF quirk exists, the byte family was never blocked). This entry records the HW milestone + adds a regression test (test_execute). `div` is the HW-tested representative; `mul/muls/divs` (same pocket, same silicon path, same byte mul/div helper shared by shmup_demo / mr_robot / a_test_battle) inferred safe by the same logic used for the word pocket. HW-verified this cycle: ONLY `div A, C` (CB 51). Consistent with the USER_MANUAL §12.1 quote's own carve-out that byte r+r (C8..CF) is safe (word/long r+r was the blanket-broken claim, itself already disproven for the mul/div pocket at word size in v11).",
     "2026-07-06.v11: HW-RESOLVED. Flashed test ROM `hw_test_muldiv` on a real NGPC proved `div WA, BC` (`D9 50`, the mul/div r+r pocket sub-op 0x50) EXECUTES cleanly (GREEN backdrop) and is CORRECT (XWA before 0x000003E8=1000, XBC 0x0000000A=10, XWA after 0x00000064 = quotient 100 in the low word, remainder 0 in the high word). The `mul/muls/div/divs` WORD register-to-register pocket (0x40..0x5F) is therefore NOT silicon-broken, joining the `ld` copies (v7) and the add/adc/sub/sbc/and/xor/or arith-logic r+r family (v10). `cpu.d8_df_register_to_register` safe-lists 0x40..0x5F (range [64,95]); `div` is the HW-tested representative, `mul/muls/divs` (same pocket, same silicon path, same CC900 mul/div helper) inferred safe by the same logic used for the add family. This DEMOLISHES the USER_MANUAL §12.1 blanket `sub-op 0x80..0xFF hangs` rule for the entire D8..DF word r+r family -- ONLY the shift-by-A family (0xF8..0xFF) stays silicon-broken (separate quirk, count=0 edge case). The matcher + d8_df entry prose already reflected this; this entry bumps the DB version to record the milestone.",
@@ -18,8 +19,8 @@
       "quirk_id": "cpu.d8_df_register_to_register",
       "category": "broken-opcode-family",
       "confidence": "documented",
-      "summary": "D8..DF working-bank WORD prefix: only the shift-by-A family (0xF8..0xFF, separate quirk) still stops as silicon-broken. The arith/logic ALU r+r family (add/adc/sub/sbc/and/xor/or, hw_test_addrr 2026-07-05) AND the mul/muls/div/divs r+r pocket 0x40..0x5F (hw_test_muldiv 2026-07-06: `div WA,BC`/`D9 50` runs and is correct) are HW-confirmed executable, matching the `ld` copies (v7) and the already-trusted E8..EF long mirror.",
-      "note": "This is the D8..DF working-bank WORD register prefix. USER_MANUAL_EN.md §12.1 claimed a blanket `r+r sub-op 0x80..0xFF hangs the CPU`; that blanket rule is now DISPROVEN on hardware for the `ld` copies (v7, retail mr_robot) and for `add` (v10, hw_test_addrr GREEN). Executable (safe-listed): sub-ops 0x00..0x3F (inc/dec/scc, non-r+r loads, extz/exts, multu/muls imm, ldc, cpl/neg); 0x60..0x7F; the arith/logic ALU r+r family add 0x80..0x87 / adc 0x90..0x97 / sub 0xA0..0xA7 / sbc 0xB0..0xB7 / and 0xC0..0xC7 / xor 0xD0..0xD7 / or 0xE0..0xE7; the `ld` r+r copies 0x88..0x8F + 0x98..0x9F; the compact immediate load family 0xA8..0xAF; the ALU-immediate family 0xC8..0xCF; the cp r,imm3 family 0xD8..0xDF; the shift/rotate-with-imm-count family 0xE8..0xEF; the CP r+r family 0xF0..0xF7; and the mul/muls/div/divs r+r pocket 0x40..0x5F (hw_test_muldiv 2026-07-06 GREEN). STILL silicon-broken: only the shift-by-A family 0xF8..0xFF (separate quirk for the count=0 edge case). Reference execution stops there instead of inventing a post-state.",
+      "summary": "D8..DF working-bank WORD prefix: the matcher now stops ONLY the sub-op block 0xB8..0xBF, which the Toshiba opcode map gives as `EX R,r` (word) -- an ordinary instruction both cores execute. NO measurement shows it broken, and the shift-by-A family (0xF8..0xFF) is NOT silicon-broken either (safe-listed; the old 'separate quirk' never existed). Every other sub-op is HW-cleared or safe-listed.",
+      "note": "⚠️ KNOWN-FALSE BLOCK KEPT ON PURPOSE (2026-12-15): ~70 tests in 14 files use `D8 B8` as the canonical 'silicon-broken' fixture of the stop-status machinery (CLI payloads, event log, trace, breakpoints, savestate). Retiring this entry means migrating them to a test-only quirk database first -- conformite/chantiers/A_FAIRE.md. Until then the Python reference stops on `ex WA,r`, the native core executes it, and native_diff reports `ref-stale-quirk` there. This is the D8..DF working-bank WORD register prefix. USER_MANUAL_EN.md §12.1 claimed a blanket `r+r sub-op 0x80..0xFF hangs the CPU`; that blanket rule is now DISPROVEN on hardware for the `ld` copies (v7, retail mr_robot) and for `add` (v10, hw_test_addrr GREEN). Executable (safe-listed): sub-ops 0x00..0x3F (inc/dec/scc, non-r+r loads, extz/exts, multu/muls imm, ldc, cpl/neg); 0x60..0x7F; the arith/logic ALU r+r family add 0x80..0x87 / adc 0x90..0x97 / sub 0xA0..0xA7 / sbc 0xB0..0xB7 / and 0xC0..0xC7 / xor 0xD0..0xD7 / or 0xE0..0xE7; the `ld` r+r copies 0x88..0x8F + 0x98..0x9F; the compact immediate load family 0xA8..0xAF; the ALU-immediate family 0xC8..0xCF; the cp r,imm3 family 0xD8..0xDF; the shift/rotate-with-imm-count family 0xE8..0xEF; the CP r+r family 0xF0..0xF7; and the mul/muls/div/divs r+r pocket 0x40..0x5F (hw_test_muldiv 2026-07-06 GREEN). STILL silicon-broken: only the shift-by-A family 0xF8..0xFF (separate quirk for the count=0 edge case). Reference execution stops there instead of inventing a post-state.",
       "execution_stop_status": "silicon-broken",
       "sources": [
         {
@@ -143,35 +144,6 @@
           ]
         ]
       }
-    },
-    {
-      "quirk_id": "cpu.link_xiy_large_frame",
-      "category": "broken-opcode-form",
-      "confidence": "documented",
-      "summary": "LINK XIY with a large frame is broken on real NGPC silicon.",
-      "note": "This LINK XIY form is documented as broken on NGPC silicon once the frame size reaches 5 or more. Reference execution stops here instead of pretending the stack-frame side effects are valid.",
-      "execution_stop_status": "silicon-broken",
-      "sources": [
-        {
-          "document": "DEVLOG.md",
-          "section": "Jalon 8 silicon bugs",
-          "quote": "link XIY, N with N>=5 BROKEN on silicon. Absolute limit N<=4. Bisect z10(N=8)/z11(N=6)/z12(N=5) all KO. Fix: link XIY,4 max."
-        },
-        {
-          "document": "T900_DENSE_REF.md",
-          "section": "LINK XIY",
-          "quote": "LINK XIY with a large frame size is documented broken on NGPC silicon; t900cc caps the frame to N<=4 in generated prologues."
-        },
-        {
-          "document": "DECISIONS.md",
-          "section": "prologue shape",
-          "quote": "Reference prologue uses link XIY, 0 (N=0 safe); larger N values trip the NGPC silicon LINK XIY bug."
-        }
-      ],
-      "matcher": {
-        "kind": "warning_contains",
-        "pattern": "!BROKEN LINK XIY"
-      }
     }
   ],
   "retired_entries": [
@@ -221,6 +193,42 @@
           "rom": "stargunner_j16_C4_phase4_BROKEN_HW_20260520.ngc",
           "outcome": "crash-on-real-NGPC",
           "note": "Chantier 4 P-4 peephole emitted `add WA, imm16` (encoding `D0 C8 lo hi`, prefix 0xD0 + ALU-imm sub-op 0xC8). Console crashed directly at boot. The previous matcher version included `safe_second_ranges: [[200, 207]]` (0xC8..0xCF) marking ALU-imm sub-ops as safe, but the DISASM_CROSSCHECK.md source quote (line 15 of this entry) was correct: 'D0 prefix (all sub-ops) broken on real NGPC silicon'. Cross-check confirmed: CC900's `a_stargunner_j16.ngc` emits 0 instances of `<alu> WA, imm` in f_code — the official compiler has avoided this family for 25+ years. Matcher updated 2026-05-20 to remove [200, 207]. D1..D7 + ALU-imm theoretically might still work (CC900 uses standalone D1..D7 in production per the same quote), but no production t900cc output exercises them; the conservative `safe_second_ranges` keeps only the `[168, 175]` compact-imm3 range which is documented safe."
+        }
+      ]
+    },
+    {
+      "quirk_id": "cpu.link_xiy_large_frame",
+      "category": "broken-opcode-form",
+      "confidence": "documented",
+      "summary": "LINK XIY with a large frame is broken on real NGPC silicon.",
+      "note": "RETIRED 2026-12-15 (see hw_validation_history). This LINK XIY form is documented as broken on NGPC silicon once the frame size reaches 5 or more. Reference execution stops here instead of pretending the stack-frame side effects are valid.",
+      "execution_stop_status": "silicon-broken",
+      "sources": [
+        {
+          "document": "DEVLOG.md",
+          "section": "Jalon 8 silicon bugs",
+          "quote": "link XIY, N with N>=5 BROKEN on silicon. Absolute limit N<=4. Bisect z10(N=8)/z11(N=6)/z12(N=5) all KO. Fix: link XIY,4 max."
+        },
+        {
+          "document": "T900_DENSE_REF.md",
+          "section": "LINK XIY",
+          "quote": "LINK XIY with a large frame size is documented broken on NGPC silicon; t900cc caps the frame to N<=4 in generated prologues."
+        },
+        {
+          "document": "DECISIONS.md",
+          "section": "prologue shape",
+          "quote": "Reference prologue uses link XIY, 0 (N=0 safe); larger N values trip the NGPC silicon LINK XIY bug."
+        }
+      ],
+      "matcher": {
+        "kind": "warning_contains",
+        "pattern": "!BROKEN LINK XIY"
+      },
+      "hw_validation_history": [
+        {
+          "date": "2026-12-15",
+          "rom": "hw_test_link_xiy",
+          "outcome": "CLEARED on real hardware, 3 identical passes: `link XIY,dd` with dd = -8 / 0 / +4 / +8 gives EXACTLY the Toshiba result (PUSH XIY ; LD XIY,XSP ; ADD XSP,dd), 0 gap, and both cores already do the same. The 'N >= 5 broken' of Jalon 8 came from a POSITIVE frame size, which moves XSP back UP over the saved XIY: the program's sign error, not a chip bug. Fiches MCP, disassembler and doc corrected by the documentation session the same day."
         }
       ]
     }

@@ -605,7 +605,7 @@ Every claim in §2.2 checked against what the core actually does.
 
 | # | Datasheet / derivation | Core | Verdict |
 |---|---|---|---|
-| 1 | `SC0MOD`, `SC0CR`, `BR0CR` **after reset = 0x00** (fig 3.11(6), 3.11(8)) | fresh machine reads `0x00` on all three | ✅ |
+| 1 | `SC0MOD`, `SC0CR`, `BR0CR` **after reset = 0x00** (fig 3.11(6), 3.11(8)) | COLD boot (real BIOS) reads `0x00` on all three (`kIoPageToshibaReset`, 2026-12-15); the HAND-OFF page still holds `00 20 69 15` at 0x50-0x53, of unknown origin (SIO-010) | ⚠️ hand-off |
 | 2 | **CTSE is bit 6 of SC0MOD**, and exists on **channel 0 only** (fig 3.11(12) shades it "isn't in channel 1") | `mem[0x000052] & 0x40`, `memory.cpp` `serial_tick`; only channel 0 is modelled | ✅ |
 | 3 | CTS halts the **next** byte, never one already shifting (§3.11 + fig 3.11(16) Note 1) | `serial_tx_shifting` latches the commit | ✅ |
 | 4 | `SC0MOD=0x69`, `BR0CR=0x05` ⇒ **3200 cycles/byte** | `kSerialByteCycles = 3200`, used for **both** TX (`z80.cpp`) and RX (`memory.cpp`) | ✅ |

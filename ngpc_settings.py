@@ -551,10 +551,56 @@ def soft_patching(s: QSettings) -> bool:
     return bool(s.value("general/soft_patching", True, type=bool))
 
 
+# ---- going online: NOTHING leaves the machine until the player has said yes ------------
+# One question at the first start (the shell's "Internet" dialog) covers both online
+# features: the update check and the catalogue. Until it is answered, neither runs.
+# A player who had the update check before this question existed keeps it offered
+# ticked in that dialog (`net_existing_user`), but it still waits for the answer.
+def net_asked(s: QSettings) -> bool:
+    return bool(s.value("net/asked", False, type=bool))
+
+
+def net_existing_user(s: QSettings) -> bool:
+    """Settings from before the question existed: someone who already used the app."""
+    return any(k != "net/asked" for k in s.allKeys())
+
+
 def check_updates(s: QSettings) -> bool:
-    # Default ON: one quiet request to GitHub at most once a day (ngpc_update). The
-    # point of the feature is that players hear of a release without going to look.
-    return bool(s.value("general/check_updates", True, type=bool))
+    # One quiet request to GitHub at most once a day (ngpc_update) -- only once the
+    # player has answered the Internet question, and said yes to it.
+    if not net_asked(s):
+        return False
+    return bool(s.value("general/check_updates", False, type=bool))
+
+
+def catalogue_enabled(s: QSettings) -> bool:
+    """The online catalogue (ngpc_catalogue): off until the player says yes."""
+    return net_asked(s) and bool(s.value("net/catalogue", False, type=bool))
+
+
+def catalogue_on_startup(s: QSettings) -> bool:
+    """Look for what is new at every start (when the catalogue is on)."""
+    return bool(s.value("net/catalogue_startup", True, type=bool))
+
+
+def catalogue_tabs_shown(s: QSettings) -> bool:
+    """The two pages in the sidebar. Off hides them entirely."""
+    return bool(s.value("net/catalogue_tabs", True, type=bool))
+
+
+PATCH_INSTALL, PATCH_COPY = "install", "copy"
+
+
+def patch_default_action(s: QSettings) -> str:
+    v = str(s.value("patches/default_action", PATCH_INSTALL, type=str))
+    return v if v in (PATCH_INSTALL, PATCH_COPY) else PATCH_INSTALL
+
+
+def patch_save_policy(s: QSettings) -> str:
+    """What a patched game starts with when the original game has a save:
+    'ask' the first time (default), always a 'new' game, or always a 'copy'."""
+    v = str(s.value("patches/save_policy", "ask", type=str))
+    return v if v in ("ask", "new", "copy") else "ask"
 
 
 def cart_wait_states(s: QSettings) -> bool:

@@ -405,7 +405,7 @@ class RunStepsTests(unittest.TestCase):
     def test_step_exec_cli_seed_bios_handoff_minimal_shortcut(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             rom_path = Path(tmpdir) / "demo.ngc"
-            self._write_demo_rom(rom_path, 0x00200040, b"\xE8\x2F\x30")
+            self._write_demo_rom(rom_path, 0x00200040, b"\xE8\x2F\x3C")
             out = io.StringIO()
 
             with redirect_stdout(out):
@@ -434,7 +434,7 @@ class RunStepsTests(unittest.TestCase):
     def test_step_exec_cli_seed_bios_handoff_minimal_allows_explicit_intnest_override(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             rom_path = Path(tmpdir) / "demo.ngc"
-            self._write_demo_rom(rom_path, 0x00200040, b"\xE8\x2F\x30")
+            self._write_demo_rom(rom_path, 0x00200040, b"\xE8\x2F\x3C")
             out = io.StringIO()
 
             with redirect_stdout(out):

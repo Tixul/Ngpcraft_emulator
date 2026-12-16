@@ -227,6 +227,23 @@ class FlashTests(unittest.TestCase):
         self._settle()
         self.assertEqual(self.m.read(BLOCK_8K_A, 1), bytes([0xFF]))
 
+    def test_an_F0_sent_DURING_an_erase_is_IGNORED(self) -> None:
+        """Measured the hard way (OPEN_ITEMS 2026-09-11, register FLASH-104): a probe sent
+        its AMD reset to a chip in the middle of an erase, the cartridge ignored it, stayed
+        busy, the next instruction was fetched out of status bits and the console died.
+        The reset must not hand the memory back before the operation ends."""
+        self._program(BLOCK_8K_A, 0x00)
+        self._unlock()
+        self._cmd(CART + 0x5555, 0x80)
+        self._unlock()
+        self._cmd(BLOCK_8K_A, 0x30)
+        self._reset_chip()
+        self.assertNotIn(self.m.read(BLOCK_8K_A, 1), (b"\x00", b"\xFF"),
+                         "the reset gave the memory back in the middle of the erase")
+        self._settle()
+        self.assertEqual(self.m.read(BLOCK_8K_A, 1), bytes([0xFF]),
+                         "and the erase still completes")
+
     def test_a_1_asked_over_a_0_COMPLETES_AS_THE_AND_without_DQ5(self) -> None:
         """What the retail BIOS's boot test counts on (0xFF3013, emulator issue #27).
 

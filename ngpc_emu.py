@@ -1,3 +1,7 @@
+# ⛔ CŒUR PYTHON GELÉ (16/12/2026, accord de Tixul) : plus aucune correction ici.
+#   Les jeux tournent sur le cœur C++ (cpp/src) ; c'est lui qu'on corrige, contre les
+#   mesures console et la doc Toshiba. Ses tests sont exclus par défaut : voir
+#   tests/conftest.py (« python_gele », pytest --python-gele).
 """Minimal headless entry point for NgpCraft Emulator."""
 
 from __future__ import annotations
@@ -3328,7 +3332,7 @@ def _cpu_control_register_rows(cpu: NgpcCpuState) -> list[dict[str, object]]:
     )
     rows.append(
         {
-            "name": control_register_name(0x30),
+            "name": control_register_name(0x3C),   # INTNEST is 3CH (CPU-914)
             "size": "word",
             "value": None if control is None else control.intnest,
             "value_hex": _hex_or_none(None if control is None else control.intnest, 4),

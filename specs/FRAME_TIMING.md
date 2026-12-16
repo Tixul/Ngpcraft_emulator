@@ -312,9 +312,10 @@ visible→VBlank boundary; the bit just becomes set. Phase 3.2.2b
 
 `core/execute.py` adds two pieces:
 
-1. **`_try_execute_reti`** — opcode `0x07` (RETI). Pops a 4-byte PC
-   at XSP (top of stack), then a 2-byte SR at XSP+4, advances XSP by
-   6. Decodes the popped SR into all six flags + `iff_level` + `rfp`
+1. **`_try_execute_reti`** — opcode `0x07` (RETI). Reads the 2-byte SR
+   at XSP (top of stack), then the 4-byte PC at XSP+2, advances XSP by
+   6 (Toshiba; confirmed on the console 2026-12-15, `hw_test_conformite`,
+   INT-601 — this line said the opposite until then). Decodes the popped SR into all six flags + `iff_level` + `rfp`
    atomically. Mirrors the existing `_try_execute_push_pop_sr` block.
 
 2. **`try_deliver_pending_irq(view, cpu, memory, irq_state)`** —

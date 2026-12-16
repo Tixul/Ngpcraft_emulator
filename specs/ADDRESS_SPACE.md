@@ -19,10 +19,9 @@ Current mapped regions:
   `0x70`-`0x7A` = the interrupt priority (INTxx) registers.
 - `0x004000..0x006BFF` : user RAM
 - `0x006C00..0x006FB7` : system-reserved RAM
-- `0x006FB8..0x006FFC` : **user interrupt vector table** — `0x6FB8 + index * 4`,
+- `0x006FB8..0x006FFF` : **user interrupt vector table** (18 slots of 4 bytes; the last one is `0x6FFC..0x6FFF`, INT-301) — `0x6FB8 + index * 4`,
   per the SNK SDK. `0x006FCC` (the VBlank hook) is simply slot 5. The BIOS handler
   runs first and *chains* to the pointer stored here. See `specs/FRAME_TIMING.md`.
-- `0x006FFD..0x006FFF` : system-reserved RAM tail
 - `0x007000..0x007FFF` : shared Z80 RAM
 - `0x008000..0x008FFF` : K2GE/video registers and palette RAM
 - `0x009000..0x0097FF` : SCR1 map
@@ -30,6 +29,8 @@ Current mapped regions:
 - `0x00A000..0x00BFFF` : character RAM
 - `0x200000..(0x200000 + rom_size - 1)` : loaded cart ROM image
 - remaining `0x200000..0x3FFFFF` addresses beyond the file size are tagged as unloaded cart flash
+- `0x800000..0x9FFFFF` : the SECOND 2 MB chip of a 4 MB cartridge (MEM-103; real hardware,
+  `tests/test_second_rom_chip.py`; SNK's own 1998 doc ignores two-chip carts)
 - `0xFF0000..0xFFFFFF` : BIOS ROM
 
 Current scope:
@@ -42,16 +43,18 @@ Current scope:
 Cold-start values modeled (per `MEMORY_READ.md` §2):
 - on-chip RAM/VRAM (Work RAM, system page, shared Z80 RAM, K2GE,
   SCR1/SCR2 maps, character RAM) read as `0x00` at reset
-- `0x006F91` carries the ROM header `mode_raw` byte
-- CPU I/O page (`0x000000..0x0000FF`) is mapped but not yet backed
+- `0x006F91` (OS_Version) = `0x10` on a colour console, `0x00` with the mono setting,
+  whatever the cartridge header says (SYSRAM-008; the frozen Python core still seeds it
+  from header byte 0x23)
+- CPU I/O page (`0x000000..0x0000FF`): see the region list above and `RESET_STATE.md` § 1-bis
+  (a cold boot uses the Toshiba after-reset bits, the hand-off the page the BIOS leaves)
 
 Not modeled yet:
 - mirroring
-- bus timing
-- read/write side effects
-- BIOS backing image loading
 - dynamic banking behavior if required later
-- CPU I/O page reset values (timers, DMA channels, IRQ controller)
+
+(Bus timing, read/write side effects, the BIOS image and the I/O page reset values are
+all modelled in the C++ core now -- this list predates them.)
 
 CLI user:
 - `python ngpc_emu.py addr-info <rom> <address>`

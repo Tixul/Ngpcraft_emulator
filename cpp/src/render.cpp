@@ -57,7 +57,6 @@ constexpr uint32_t kOamCpcBase    = 0x008C00;
 constexpr uint32_t kScr1Map       = 0x009000;
 constexpr uint32_t kScr2Map       = 0x009800;
 constexpr uint32_t kCharRam       = 0x00A000;
-constexpr uint32_t kBgcRegister   = 0x008118;
 constexpr uint32_t kK1geMode      = 0x0087E2;
 
 /* K1GE upper-palette-compatible mode: a 3-bit LEVEL look-up, then a 12-bit colour.
@@ -189,7 +188,7 @@ void Machine::render_scanline(uint32_t line) {
      *    a game that wants black simply leaves 0x83E0[index] black (the empty-
      *    memory cold start still resolves to 0, i.e. black). The enable bits do
      *    not gate the colour. */
-    const uint8_t bgc = mem[kBgcRegister];
+    const uint8_t bgc = bgc_log[line];   /* as the line opened: K2GE-208, next line */
     const uint16_t backdrop = color_at(*this, kPaletteBg + (bgc & 0x07) * 2u);
     for (unsigned x = 0; x < kScreenWidth; ++x) row[x] = backdrop;
 

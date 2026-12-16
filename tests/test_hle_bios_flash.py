@@ -187,6 +187,17 @@ class HleBiosSave(unittest.TestCase):
                 self.assertIn(inte0 & 0x07, range(1, 7),
                               "INT0 masked: the alarm would fire into nothing")
 
+    def test_a_later_system_call_leaves_the_alarm_request_alone(self):
+        """BIOS-307 (conformite/) : the `swi 1` trap parked the game's XIX and its target
+        at 0x6C44 / 0x6C48 -- inside the request ALARMSET keeps at 0x6C42..0x6C48. Any
+        later call wiped the pending alarm. The trap now keeps both on the stack."""
+        self.assertEqual(self._alarmset(self.VECT_ALARMSET, 0x15, 0x07, 0x30), SYS_SUCCESS)
+        st = self.m.cpu(); st.regs[4] = 0x00123456; self.m.set_cpu(st)     # XIX
+        self._syscall(wa=0x01 << 8)                                         # CLOCKGEARSET
+        self.assertEqual(self.m.read(0x006C42, 4), bytes([0x15, 0x07, 0x30, 0xFF]))
+        self.assertEqual(self.m.read(0x006C48, 1)[0], 2)
+        self.assertEqual(self.m.cpu().regs[4], 0x00123456, "the game's XIX was not given back")
+
     def test_an_alarm_is_validated_before_anything_is_written(self):
         """Retail validates every field first, in binary after its loose BCD
         conversion. Ours wrote the day to the chip, then refused the hour."""
@@ -269,19 +280,27 @@ class IntlvsetShadows(unittest.TestCase):
                 nibble = 0x08 | 3
                 got_reg, got_shadow = self.m.read(reg, 1)[0], self.m.read(shadow, 1)[0]
                 pick = (lambda v: v >> 4) if source & 1 else (lambda v: v & 0x0F)
-                self.assertEqual(pick(got_reg), nibble)
+                # Bit 3 / bit 7 of the register READ the request flip-flop (INT-020),
+                # not what was written: only the level bits are compared there.
+                self.assertEqual(pick(got_reg) & 0x07, nibble & 0x07)
                 self.assertEqual(pick(got_shadow), nibble,
                                  "the shadow games read was not updated")
-                self.assertEqual(got_reg, got_shadow,
+                self.assertEqual(got_reg & 0x77, got_shadow & 0x77,
                                  "the register and its shadow drifted apart")
 
     def test_the_shadow_is_the_source_of_truth_not_the_register(self):
         """INTE45 carries VBlank's level in its low nibble and the hand-off leaves it
         at 0xDC. Setting source 1 must yield 0xB0 -- the retail BIOS's answer -- and
         NOT 0xBC, which is what reading the register back would produce."""
-        self.assertEqual(self.m.read(0x71, 1)[0], 0xDC, "the hand-off value moved")
+        # Levels only: bits 3 / 7 read the request flip-flops (INT-020).
+        self.assertEqual(self.m.read(0x71, 1)[0] & 0x77, 0x54, "the hand-off value moved")
+        # Since 16/12 the hand-off leaves the shadow at DC like the console (BIOS-313), i.e.
+        # equal to the register: the retail BIOS then answers BC, and so does the HLE.
+        # Zero the shadow so that reading the register and reading the shadow differ.
+        self.m.write(0x6C25, b"\x00")
         self._intlvset(1, 3)
-        self.assertEqual(self.m.read(0x71, 1)[0], 0xB0)
+        self.assertEqual(self.m.read(0x71, 1)[0] & 0x77, 0x30)
+        self.assertEqual(self.m.read(0x6C25, 1)[0], 0xB0, "the shadow holds the BIOS's answer")
 
     def test_two_sources_sharing_a_register_accumulate(self):
         """Sources 2 and 3 share 0x73. Faselei! shows the retail sequence 0x0B then
@@ -291,7 +310,7 @@ class IntlvsetShadows(unittest.TestCase):
         self.assertEqual(self.m.read(0x6C27, 1)[0], 0x0B)
         self._intlvset(3, 2)
         self.assertEqual(self.m.read(0x6C27, 1)[0], 0xAB)
-        self.assertEqual(self.m.read(0x73, 1)[0], 0xAB)
+        self.assertEqual(self.m.read(0x73, 1)[0] & 0x77, 0x23)   # levels; bits 3/7 = INT-020
 
 
 @unittest.skipUnless(IMAGE.exists(), "hle_bios/bios_hle.bin not built")

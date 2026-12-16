@@ -411,7 +411,7 @@ Ne pas le bouger seul.
 | chemin d'une interruption | **110,0 cy** | annexe B **110**, mesure **111,5** |
 | `ldir` / `ldirw` RAM→RAM | 14,09 / 14,05 cy/iteration | **14,12 / 14,16** |
 | `ldirw` ROM→VRAM | 18,05 | **18,16** |
-| etranglement VRAM | 2,9 cy **par acces** | **2,74** (v3) et **2,95** (v20) |
+| etranglement VRAM | 3,0 cy **par acces** (`vram_wait` 4 depuis le 16/12 ; 10 facturait 7,08) | **2,74** (v3) et **2,95** (v20) |
 | suite | **2115 verts** | — |
 
 ### Ce que les tirs v20 et v21 ont change

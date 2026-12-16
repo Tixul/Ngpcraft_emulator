@@ -15,6 +15,13 @@ Instruction coverage is checked the same way: a sweep of a 90-cartridge corpus, 
 driven for 400 frames, currently finds **no ROM stopped by a missing opcode**. That sweep
 is a feature you can run yourself — see [ROM analysis](#rom-analysis).
 
+Hardware behaviour is checked against the console itself. Small test ROMs run on a real
+Neo Geo Pocket Color, and the core is corrected to match what the screen shows: CPU
+results (division overflow, interrupt frames, undefined opcodes), the bus and wait-state
+timing, interrupt and timer registers, what each I/O register reads back, and the raster
+line counter. Each correction comes with a test that fails on the old behaviour
+(`tests/test_conformite_console.py`, `tests/test_conformite_cpu.py`).
+
 <img width="1076" height="761" alt="emulateur01" src="https://github.com/user-attachments/assets/24dd060d-5b35-4ef6-83dd-916a618ba244" />
 
 ## Available versions
@@ -82,9 +89,10 @@ Android sources are maintained separately; this repository contains its installa
 - **Video recording with sound** — the ⏺ button beside GIF records an **MP4** (640 × 608,
   pixels kept sharp, the game's music and effects included) until you click it again, up
   to ten minutes. It is recorded in game time, so fast-forward and slow motion still give
-  a real-speed video, and the sound stays on the picture. Needs
-  [ffmpeg](https://ffmpeg.org) on the `PATH`; without it, the sound alone is saved as a
-  `.wav`. Files go to the screenshot folder.
+  a real-speed video, and the sound stays on the picture. With
+  [ffmpeg](https://ffmpeg.org) on the `PATH` (or `ffmpeg.exe` placed beside the emulator)
+  you get an MP4; without it, an `.avi` that every common player reads (bigger, at twice
+  the console's size). Files go to the screenshot folder.
 - **Screenshots** (`F12`, folder configurable), **FPS overlay**, and a **player toolbar**
   that can auto-hide when the mouse goes still and reappear on the next move (optional).
 - **Controller support (beta, not yet hardware-tested)** — cross-platform game pads via
@@ -135,10 +143,24 @@ Android sources are maintained separately; this repository contains its installa
 - **Patches applied on load (IPS / BPS)** — put `Game.ips` or `Game.bps` next to
   `Game.ngc` (for a game inside an archive: next to the archive, named after the game)
   and the fan translation or hack is applied in memory as the game loads. The ROM file is
-  never touched, and the game's save goes to the separate `.flash` file so the clean dump
-  stays clean. A `.bps` made for another dump is refused and the reason is shown; an
+  never touched, and the patched game gets **a save of its own** (`saves/Game.patch.flash`),
+  so the clean dump stays clean and playing the original again never loads the patched
+  game's save. A `.bps` made for another dump is refused and the reason is shown; an
   `.ips` carries no checksum, so the name of the patch in use is shown at every launch.
   *Settings ▸ General* can turn it off.
+- **Homebrew & Patches catalogue (optional, online)** — two pages in the sidebar, fed by
+  the lists [ngpc-dev.com](https://www.ngpc-dev.com) publishes. *Homebrew*: the games
+  whose authors allowed them to be listed, with screenshots and a button to the game's
+  page on the site (the game itself is downloaded there, from its author). *Patches*:
+  translations, fixes and leaderboard patches, matched against **your** library — a
+  played cartridge, its save written inside the ROM, is still recognised as the dump the
+  patch was made for. *Install* applies the patch at every launch without changing your
+  file (right-click the game in the library to switch patches or go back to the
+  original); *Make a patched copy* writes a new ROM next to yours. A patched game always
+  saves to its own file; when the original already has a save you choose, the first
+  time, whether the patched game starts a new game or from a copy of it (the original
+  save is only read). **Nothing goes online until you say so**: the first start asks,
+  and *Settings ▸ Internet* changes it at any time.
 - **ROM analysis** — right-click a game to boot it, drive it, and report what is wrong
   with it. See [ROM analysis](#rom-analysis).
 - **Crash reports** — a ROM fault writes a detailed `crashes/*.txt` (reason, PC, opcode,
@@ -226,9 +248,11 @@ asks GitHub for the latest release and tells you whether there is a newer one.
 - **macOS**: the button opens the download page instead of replacing the application.
   Follow the [macOS backup precautions](#macos-application-bundle-and-upgrades) before
   changing an existing installation.
-- **At startup** the emulator checks by itself, at most once a day, and never opens a window
-  over a game you are playing (the Settings page says it instead). Untick *Check for
-  updates at startup* to turn this off; *Skip this version* silences one release.
+- **At startup** the emulator checks by itself, at most once a day — only if you allowed
+  it when the first start asked about the Internet (or ticked *Check for updates at
+  startup* since) — and never opens a window over a game you are playing (the Settings
+  page says it instead). Untick the box to turn this off; *Skip this version* silences one
+  release.
 - **Windows/Linux in-app updates keep your data**: only the program file is replaced.
   Saves, save states, settings, covers and the library sit in folders next to it and
   are not touched.
@@ -947,7 +971,7 @@ numbers are in [`hw_calibration/`](hw_calibration/README.md).
 | `irq_transparent_queue` — an interrupt is **transparent** to the interrupted stream's bus state (queue/debt saved on delivery, restored on `reti`) | **on** | `cpu_calib_v19` (silicon, 2026-08-29). Without it the ISR's cycles **refill the interrupted code's queue**, so an interrupt made the interrupted code *cheaper* (−0.574 cy/instruction) — impossible, since during the ISR the bus is fetching the ISR's own bytes. ⚡ v19 measures the per-interrupt cost against how bus-bound the interrupted loop is: **112.6 / 112.0 / 110.7 / 110.5**, contrast **+1.5**, where both overlap models predicted **+18.0** and **+11.6**. Armed, our contrast is **−1.2**. ⛔ And `branch_taken_extra` is **not** charged on a transparent `reti`: it models queue *refill*, and a restored queue is not refilled |
 | `ldir_cost` / `ldirw_cost` — per iteration of the byte / word block copy | **14 / 14** | `cpu_calib_v20` and `v21` on silicon: a `ldirb` **and** a `ldirw` both cost **14,0x cy per iteration** RAM→RAM — exactly Appendix B (3), `7n + 1` **states**. ⚠️ Our long-standing **18** was not wrong, it was **mis-attributed**: fitted against the reference HiColor copier, which copies **ROM → VRAM**, it carried 14 (the instruction) **+ 4** (the price of reading its source over the cart's **8-bit** bus). Applying it to every transfer made us **29 % too expensive** on any RAM→RAM or RAM→VRAM copy — most of what games do |
 | `block_cart_src_per_byte` — extra cycles per byte a block transfer reads **from the cart** | **2** | `cpu_calib_v21`, four paths of the same `ldirw`: RAM→RAM **14,04**, RAM→VRAM **14,12** (the destination costs **nothing**, +0,08), ROM→RAM **18,16**, ROM→VRAM **18,16** — the **source** carries all of it, +4,12 per word iteration, and the two effects are **additive** (+4,20 predicted). ⛔ The **byte** form's 2 cy is *derived* from the word measurement (4 ÷ 2), not measured directly |
-| `vram_wait` — cycles per **data access** to display RAM **during active display**, **block copies excluded** | **10** | `cpu_calib_v3` on silicon: **VWR 452** against **MEM 471**. Shipped at 0 until 2026-08-30, where VWR read **503** (+11.3 %) — and worse, a VRAM write cost *less* than a RAM write, since VRAM is excluded from `charge_data_access`. ⚡ **Per ACCESS, not per byte** — `cpu_calib_v20` page 3, silicon: a word write and a byte write to VRAM both cost **2,95 cy** more than the same write to RAM, ratio **1,00**. v3 could not tell (it only writes bytes, where the two forms coincide). The two shots agree on the value (2,74 and 2,95 cy/write) ⇒ **10**, which balances both (v3 −0,9 %, v20 +1,3 %). ⛔ **Not charged during a block transfer** (`in_block_copy`), and `cpu_calib_v21` says why: on a block copy the **destination costs nothing at all** — RAM→RAM 14,04 against RAM→VRAM 14,12, a difference of +0,08. The K2GE throttle is real on an isolated write and simply does not bite there. (Billing it anyway made the reference HiColor copier drift off its 4120-cycle slice and corrupt one line per band; `test_hicolor_copier_phase` catches it.) |
+| `vram_wait` — cycles per **data access** to display RAM **during active display**, **block copies excluded** | **4** (10 until 2026-12-16) | `cpu_calib_v3` on silicon: **VWR 452** against **MEM 471**. Shipped at 0 until 2026-08-30, where VWR read **503** (+11.3 %) — and worse, a VRAM write cost *less* than a RAM write, since VRAM is excluded from `charge_data_access`. ⚡ **Per ACCESS, not per byte** — `cpu_calib_v20` page 3, silicon: a word write and a byte write to VRAM both cost **2,95 cy** more than the same write to RAM, ratio **1,00**. v3 could not tell (it only writes bytes, where the two forms coincide). The two shots agree on the value (2,74 and 2,95 cy/write) ⇒ **10** balanced both under the old credit model (v3 −0,9 %, v20 +1,3 %). ⛔ **2026-12-16: 10 → 4.** By then the core billed the 10 in full (7,08 cy per write on v20, VWR 422 on v3); 4 gives 2,99 and 449 — and 4 is also the measured VRAM *read* wait (v23). `tests/test_hwcal_silicon_corpus.py`. ⛔ **Not charged during a block transfer** (`in_block_copy`), and `cpu_calib_v21` says why: on a block copy the **destination costs nothing at all** — RAM→RAM 14,04 against RAM→VRAM 14,12, a difference of +0,08. The K2GE throttle is real on an isolated write and simply does not bite there. (Billing it anyway made the reference HiColor copier drift off its 4120-cycle slice and corrupt one line per band; `test_hicolor_copier_phase` catches it.) |
 
 **Where this lands.** Against 26 silicon measurements from five calibration ROMs, the model
 is at **0.18 % mean error, 0.77 % worst case** — every one of the 26 cells now under 1 %.

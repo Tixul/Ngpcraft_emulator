@@ -175,6 +175,14 @@ un mot 16 bits 2bpp (décalage 2 bits/pixel, l'index couleur est OR'd
 couleurs : bits 0-1 = avant-plan, quartet haut = arrière-plan.
 Destination = CHAR RAM `0x00A000`..`0x00AFFF` (0x800 → 0x1000 o).
 
+> **MAJ 2026-12-16 — sans `bios.bin`, l'image HLE fournit SA police.** La décision
+> ci-dessus vaut quand un vrai BIOS est attaché. L'image de remplacement
+> (`hle_bios/bios_hle.bin`) embarque une police **dessinée maison** (`hle_bios/font_glyphs.py`),
+> rangée code pour code comme la police retail : jauges/blocs 0x02-0x0F, flèches
+> 0x10-0x13, kanji 年月日火水木金土 0x14-0x1B, ASCII 0x20-0x7E, hiragana 0x86-0x9F et
+> 0xE0-0xFD, katakana 0xA1-0xDF, ゛゜ 0xFE/0xFF. Aucun pixel SNK ; 0x1C-0x1F (logo SNK)
+> restent vides. Avant BIOS-311, seul l'ASCII existait : un menu japonais s'affichait vide.
+
 ---
 
 ## 5. Flash HLE — détail

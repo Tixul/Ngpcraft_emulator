@@ -71,10 +71,12 @@ def test_the_suite_never_touches_real_settings():
     assert where.is_relative_to(tmp), f"tests would write real settings at {where}"
 
 
-def test_shell_builds_with_three_pages(app):
+def test_shell_builds_with_its_pages(app):
     w = shell.Shell()
     try:
-        assert w._stack.count() == 3
+        # library, settings, player -- then the catalogue's Homebrew and Patches (3, 4)
+        assert w._stack.count() == 5
+        assert w._stack.widget(3) is w.homebrew and w._stack.widget(4) is w.patches
         # rail nav toggles page + checked state
         w._go(1)
         assert w._stack.currentWidget() is w.settings

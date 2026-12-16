@@ -95,7 +95,23 @@ typedef struct {
     uint8_t  alt_flags;        /* F' (shadow set, swapped by EX F,F')          */
     uint8_t  iff_level;        /* SR[12:14], 0..7                              */
     uint8_t  rfp;              /* SR[8:9], register-file bank 0..3             */
-    uint8_t  _pad[2];
+    /* 1 = PARKED ON A HALT (CPU-708, 2026-12-15). PC already points PAST the halt --
+     * Toshiba: the interrupt that wakes it pushes the address of the NEXT
+     * instruction, and RETI resumes there. While set, step() fetches nothing; the
+     * next accepted interrupt clears it. It is machine state, so it lives in this
+     * struct and travels with every savestate (run-ahead and netplay restore one
+     * per frame). Takes the place of a pad byte: the layout does not change, and
+     * a state saved before carries 0 -- it re-executes its halt, the old shape. */
+    uint8_t  halted;
+    /* Bits 24-31 of the PC (CPU-213, MEASURED on the console 2026-12-15, ROM
+     * hw_test_conformite: RET to FF000000H+label, then CALL pushed FF200D5DH). The
+     * 900/H PC is 32 bits; only A0-A23 reach the bus. `pc` above stays the 24-bit
+     * ADDRESS (every region test in the core reads it); this byte rides along:
+     * set by a 32-bit pop (RET/RETD/RETI/RET cc) or a vector, kept by sequential and
+     * relative flow, pushed back by CALL and by interrupt frames. Absolute jumps
+     * (JP/CALL #16/#24/mem) clear it -- ASSUMED, not measured. Takes the last pad
+     * byte: layout unchanged, an older savestate carries 0 (the old behaviour). */
+    uint8_t  pc_hi;
     /* Backing store for the 4 banks x 8 registers. The visible window above is
      * bank[rfp]; the core flushes/reloads it on every RFP transition. */
     uint32_t banks[4][NGPC_NREG];
@@ -103,7 +119,7 @@ typedef struct {
     /* CPU control registers, indexed by the `cr` byte of an LDC instruction:
      *   0x00/04/08/0C  DMAS0..3 (long)      0x10/14/18/1C  DMAD0..3 (long)
      *   0x20/24/28/2C  DMAC0..3 (word)      0x22/26/2A/2E  DMAM0..3 (byte)
-     *   0x30           INTNEST  (word)
+     *   0x3C           INTNEST  (word)   -- 3CH, not 30H (CPU-914)
      * `ldc DMAC0, WA` (D8 2E 20) is what stops 19 of the 66 commercial ROMs:
      * they program the micro-DMA controller during boot. */
     uint32_t cregs[64];
@@ -662,7 +678,15 @@ typedef struct {
     uint8_t  latch_left, latch_right, dac_left, dac_right;
     uint32_t apu_main_residue;
     uint32_t apu_step_fp;
-    uint32_t _pad1;
+    /* ⚡ THE WATCHDOG AND THE Vint LATCH, in what used to be `_pad1` (same size, so
+     * no existing state is refused: an old one carries 0 = counter 0, watchdog armed,
+     * Vint not yet raised this frame). Since 15/12 a starved watchdog BITES and the
+     * Vint line follows the window, so both decide what the machine does next and a
+     * replay that dropped them would diverge.
+     *   bits 0-21  watchdog counter, in clocks (its period is at most 2^22)
+     *   bit  30    Vint already raised this frame
+     *   bit  31    watchdog DISABLED (0 = armed, as the BIOS hands over) */
+    uint32_t wd_vint;
     uint64_t apu_chip_residue;
 
     /* --- the timers that pace the sound CPU, and the pending-interrupt mask */

@@ -222,6 +222,12 @@ silicon delivers pixels to the LCD.
     color in the backdrop block at `0x83E0..0x83EF`
   - any other pattern → disabled, fill with `K2geColor(0, 0, 0)`
     (cold-start screen is black on real hardware)
+  - **latched per line** (K2GE-208, K2GE Tech Ref § 4-6 *"reflected from the next
+    line"*; since 2026-12-16): the value standing as the line OPENS, kept in
+    `Machine::bgc_log` next to the 0x8000-0x803F snapshot. A write during line N
+    colours line N+1 onward. Before, it was read live at the end of the line.
+    Infinity Cure's H-blank handler writes `0x8035` and `0x8118` with the same
+    convention, which this keeps in phase (`tests/test_bgc_next_line.py`).
 - Backdrop block: 8 colors × 2 bytes each at `0x83E0..0x83EF`.
   Indexed by BGC bits 2..0 (0..7). Format: little-endian 12-bit 0BGR
   same as every other K2GE palette entry.

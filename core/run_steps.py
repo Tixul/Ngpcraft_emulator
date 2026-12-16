@@ -1,3 +1,7 @@
+# ⛔ CŒUR PYTHON GELÉ (16/12/2026, accord de Tixul) : plus aucune correction ici.
+#   Les jeux tournent sur le cœur C++ (cpp/src) ; c'est lui qu'on corrige, contre les
+#   mesures console et la doc Toshiba. Ses tests sont exclus par défaut : voir
+#   tests/conftest.py (« python_gele », pytest --python-gele).
 """Minimal stateful run-steps helpers for NgpCraft Emulator."""
 
 from __future__ import annotations
@@ -15,14 +19,33 @@ from core.execute import (
     seed_cpu_state_for_execution,
     try_deliver_pending_irq,
     try_deliver_pending_vector_irq,
+    _read_runtime_bytes_silent,
 )
 from core.fetch import NgpcFetchView, load_fetch_view
 from core.flash import FlashController, in_cart_window
-from core.frame_timing import RasterController, fold_vblank_irq_pending
+from core.frame_timing import (
+    K2GE_CONTROL_ADDRESS,
+    K2GE_HBLANK_IRQ_ENABLE_BIT,
+    RasterController,
+    fold_vblank_irq_pending,
+)
 from core.timers import TimerController
 
 
-def _tick_raster(raster, cycles: int, irq_state):
+def _hint_enabled(view, memory) -> bool:
+    """HI.E (0x8000 bit 6), read without recording a step read.
+
+    Unknown (no view, unmapped) counts as enabled: the BIOS leaves 0xC0 there, and
+    a harness with no video register must keep the H-INT it always had."""
+    if view is None:
+        return True
+    data = _read_runtime_bytes_silent(view, memory or {}, K2GE_CONTROL_ADDRESS, 1)
+    if not data:
+        return True
+    return bool(data[0] & K2GE_HBLANK_IRQ_ENABLE_BIT)
+
+
+def _tick_raster(raster, cycles: int, irq_state, *, hint_enabled: bool = True):
     """Advance the video clock and raise VBlank on the scanline it crosses.
 
     The A/D and the timers have always ticked here, per instruction. The raster
@@ -34,7 +57,7 @@ def _tick_raster(raster, cycles: int, irq_state):
     """
     if raster is None or irq_state is None:
         return irq_state
-    transitions = raster.tick(cycles)
+    transitions = raster.tick(cycles, hint_enabled=hint_enabled)
     if not transitions:
         return irq_state
     return fold_vblank_irq_pending(irq_state, transitions)
@@ -219,7 +242,8 @@ def build_run_steps(
                 # drift behind Metal Slug's flickering raster split (DEVLOG
                 # 2026-07-16). The native core ticks its peripherals here too.
                 current_irq_state = _tick_raster(
-                    raster, delivery.cycles_consumed, current_irq_state
+                    raster, delivery.cycles_consumed, current_irq_state,
+                    hint_enabled=_hint_enabled(view, current_memory),
                 )
                 current_irq_state = _tick_adc(
                     adc, delivery.cycles_consumed, current_memory, current_irq_state
@@ -262,7 +286,8 @@ def build_run_steps(
         # it here, beside the A/D and the timers, is what makes VBlank pending at
         # the same instruction boundary that raises it -- see RasterController.
         current_irq_state = _tick_raster(
-            raster, execution.cycles_consumed, current_irq_state
+            raster, execution.cycles_consumed, current_irq_state,
+            hint_enabled=_hint_enabled(view, current_memory),
         )
         current_irq_state = _tick_adc(
             adc, execution.cycles_consumed, current_memory, current_irq_state

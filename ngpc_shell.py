@@ -47,6 +47,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from core import native  # noqa: E402
 from core import rom_loader  # noqa: E402
+from core import softpatch  # noqa: E402
+import zlib  # noqa: E402
+import ngpc_catalogue  # noqa: E402
+import ngpc_patches  # noqa: E402
 from core import native_session as ns  # noqa: E402  (clock-mode ids live there)
 from core.native_session import (  # noqa: E402
     NativeSession,
@@ -455,7 +459,14 @@ MENU_TEXT = {
     "analyze": "🔍  Analyze ROM…",
     "cover_set": "🖼  Choose cover image…",
     "cover_reset": "↺  Back to the auto cover",
+    "patch": "Patch",
+    "patch_none": "None (original game)",
 }
+
+# The installed patches of a game, for its right-click menu and its subtitle. Set by
+# the Shell, which owns the patch registry (ngpc_patches); read at menu/subtitle time.
+# callable(rom path str) -> ([(patch id, label)], active patch id | None)
+PATCH_LOOKUP = None
 
 
 # ---------------------------------------------------------------- the ROM scan
@@ -821,6 +832,7 @@ class _RomMenuMixin:
     analyze_requested = None
     cover_set_requested = None
     cover_reset_requested = None
+    patch_chosen = None
 
     def contextMenuEvent(self, e) -> None:  # type: ignore[override]
         menu = QMenu(self)
@@ -834,6 +846,16 @@ class _RomMenuMixin:
         if custom_cover(self.rom) is not None:
             menu.addAction(MENU_TEXT["cover_reset"]).triggered.connect(
                 lambda: self.cover_reset_requested.emit(rom))
+        # Installed patches (Patches page): which one this game starts with.
+        items, active = PATCH_LOOKUP(rom) if PATCH_LOOKUP is not None else ([], None)
+        if items:
+            menu.addSeparator()
+            sub = menu.addMenu(MENU_TEXT["patch"])
+            for pid, label in [(None, MENU_TEXT["patch_none"])] + items:
+                act = sub.addAction(label)
+                act.setCheckable(True)
+                act.setChecked(pid == active)
+                act.triggered.connect(lambda _=False, p=pid: self.patch_chosen.emit(rom, p or ""))
         menu.exec(e.globalPos())
 
 
@@ -845,6 +867,7 @@ class GameCard(_RomMenuMixin, QFrame):
     analyze_requested = pyqtSignal(str)
     cover_set_requested = pyqtSignal(str)
     cover_reset_requested = pyqtSignal(str)
+    patch_chosen = pyqtSignal(str, str)
 
     def __init__(self, rom: Path, long_edge: int, sub: str, fav: bool, fav_tip: str,
                  title: str | None = None) -> None:
@@ -897,6 +920,7 @@ class GameRow(_RomMenuMixin, QFrame):
     analyze_requested = pyqtSignal(str)
     cover_set_requested = pyqtSignal(str)
     cover_reset_requested = pyqtSignal(str)
+    patch_chosen = pyqtSignal(str, str)
 
     def __init__(self, rom: Path, long_edge: int, show_art: bool,
                  sub: str, fav: bool, fav_tip: str, title: str | None = None) -> None:
@@ -994,6 +1018,7 @@ class RomReportDialog(QDialog):
 class LibraryPage(QWidget):
     play_requested = pyqtSignal(str)
     boot_bios_requested = pyqtSignal()
+    patch_chosen = pyqtSignal(str, str)     # ROM, patch id ("" = the original game)
 
     def __init__(self, settings, library: lib.Library) -> None:
         super().__init__()
@@ -1133,7 +1158,8 @@ class LibraryPage(QWidget):
         # Right-click labels live in a module global (see MENU_TEXT); this is its
         # only writer, so a language switch reaches menus built on any card.
         MENU_TEXT.update({k: cfg.tr(lang, f"menu_{k}")
-                          for k in ("analyze", "cover_set", "cover_reset")})
+                          for k in ("analyze", "cover_set", "cover_reset",
+                                    "patch", "patch_none")})
         self._search.setPlaceholderText(cfg.tr(lang, "search"))
         self._revbtn.setToolTip(cfg.tr(lang, "sort_reverse"))
         # Re-label the combos in place; blocking the signal keeps a language switch
@@ -1314,11 +1340,17 @@ class LibraryPage(QWidget):
         """The small stats line under a title: what the new sort keys are sorting on,
         shown so the ordering is legible instead of mysterious."""
         lang = cfg.language(self._settings)
+        bits = []
+        # The patch this game starts with, first: it is what you will play.
+        items, active = PATCH_LOOKUP(str(rom)) if PATCH_LOOKUP is not None else ([], None)
+        label = dict(items).get(active) if active else None
+        if label:
+            bits.append(cfg.tr(lang, "lib_patch_tag").format(label=label))
         plays = self._lib.plays(rom)
         if not plays:
-            return cfg.tr(lang, "never_played")
+            return " · ".join(bits + [cfg.tr(lang, "never_played")])
         units = cfg.time_units(lang)
-        bits = [cfg.tr(lang, "plays_n").format(n=plays)]
+        bits.append(cfg.tr(lang, "plays_n").format(n=plays))
         played = lib.format_playtime(self._lib.playtime(rom), units)
         if played != "—":
             bits.append(played)
@@ -1363,6 +1395,7 @@ class LibraryPage(QWidget):
                 card.analyze_requested.connect(self.analyze_rom)
                 card.cover_set_requested.connect(self.set_cover)
                 card.cover_reset_requested.connect(self.reset_cover)
+                card.patch_chosen.connect(self.patch_chosen.emit)
                 self._items[str(rom)] = card
                 cards.append(card)
                 grid.addWidget(card, i // cols, i % cols)
@@ -1382,6 +1415,7 @@ class LibraryPage(QWidget):
                 row.analyze_requested.connect(self.analyze_rom)
                 row.cover_set_requested.connect(self.set_cover)
                 row.cover_reset_requested.connect(self.reset_cover)
+                row.patch_chosen.connect(self.patch_chosen.emit)
                 self._items[str(rom)] = row
                 col.addWidget(row)
 
@@ -1574,6 +1608,7 @@ class SettingsPage(QWidget):
     scale_changed = pyqtSignal(int)  # window-size preset -> resize the window now
     storage_changed = pyqtSignal()   # settings store swapped (portable <-> registry)
     update_check_requested = pyqtSignal()   # the "check for updates" button
+    net_changed = pyqtSignal()              # Internet & catalogue settings changed
 
     def __init__(self, settings) -> None:
         super().__init__()
@@ -1597,7 +1632,7 @@ class SettingsPage(QWidget):
         self._cats.setObjectName("cats")
         self._cats.setFixedWidth(150)
         for key in ("cat_general", "cat_bios", "cat_graphics", "cat_audio",
-                    "cat_controls", "cat_hotkeys"):
+                    "cat_controls", "cat_hotkeys", "cat_net"):
             QListWidgetItem(self._cats)
         self._cats.currentRowChanged.connect(lambda i: self._stack.setCurrentIndex(i))
         root.addWidget(self._cats)
@@ -1609,6 +1644,7 @@ class SettingsPage(QWidget):
         self._stack.addWidget(self._audio_panel())
         self._stack.addWidget(self._controls_panel())
         self._stack.addWidget(self._hotkeys_panel())
+        self._stack.addWidget(self._net_panel())
         # SCROLLED, both ways. The tallest panel wants ~1000 px and the widest ~660;
         # a 1366x768 laptop (614 px of usable height at 125% scaling) has neither, and
         # without a scroll area the rows past the fold are simply unreachable -- there
@@ -1623,7 +1659,7 @@ class SettingsPage(QWidget):
         self._cats.setCurrentRow(0)
         self.retranslate()
 
-    _CATEGORY_ROW = {"bios": 1, "video": 2, "audio": 3, "controls": 4}
+    _CATEGORY_ROW = {"bios": 1, "video": 2, "audio": 3, "controls": 4, "net": 6}
 
     def show_category(self, category: str) -> None:
         self._cats.setCurrentRow(self._CATEGORY_ROW.get(category, 0))
@@ -1725,8 +1761,7 @@ class SettingsPage(QWidget):
         self._lbl_update = QLabel()
         self._autoupdate = QCheckBox()
         self._autoupdate.setChecked(cfg.check_updates(self._settings))
-        self._autoupdate.toggled.connect(
-            lambda b: self._settings.setValue("general/check_updates", b))
+        self._autoupdate.toggled.connect(self._on_autoupdate)
         self._lbl_autoupdate = QLabel()
         self._update_status = QLabel()
         self._update_status.setObjectName("hint")
@@ -1753,6 +1788,86 @@ class SettingsPage(QWidget):
         v.addWidget(self._portable_hint)
         v.addWidget(self._update_status)
         return w
+
+    def _on_autoupdate(self, on: bool) -> None:
+        # Ticking it here IS the answer to the Internet question, for updates.
+        self._settings.setValue("general/check_updates", on)
+        self._settings.setValue("net/asked", True)
+        self.net_changed.emit()
+
+    # -- Internet & catalogue
+    def _net_panel(self) -> QWidget:
+        """Everything that goes online, in one place: the catalogue's two pages, and
+        what installing a patch does with the game and its save. (The update check
+        stays under General, where it always was.)"""
+        w, v = self._panel()
+        s = self._settings
+        self._net_intro = QLabel(); self._net_intro.setObjectName("hint")
+        self._net_intro.setWordWrap(True)
+        self._net_catalogue = QCheckBox()
+        self._net_catalogue.setChecked(cfg.catalogue_enabled(s))
+        self._net_catalogue.toggled.connect(self._on_net_catalogue)
+        self._lbl_net_catalogue = QLabel()
+        self._net_startup = QCheckBox()
+        self._net_startup.setChecked(cfg.catalogue_on_startup(s))
+        self._net_startup.toggled.connect(
+            lambda b: self._settings.setValue("net/catalogue_startup", b))
+        self._lbl_net_startup = QLabel()
+        self._net_tabs = QCheckBox()
+        self._net_tabs.setChecked(cfg.catalogue_tabs_shown(s))
+        self._net_tabs.toggled.connect(self._on_net_tabs)
+        self._lbl_net_tabs = QLabel()
+        self._patch_action = QComboBox()
+        self._patch_action_items = [(cfg.PATCH_INSTALL, "patch_action_install"),
+                                    (cfg.PATCH_COPY, "patch_action_copy")]
+        for val, _key in self._patch_action_items:
+            self._patch_action.addItem("", val)
+        self._patch_action.setCurrentIndex(
+            [v for v, _ in self._patch_action_items].index(cfg.patch_default_action(s)))
+        self._patch_action.currentIndexChanged.connect(
+            lambda i: (self._settings.setValue("patches/default_action",
+                                               self._patch_action.itemData(i)),
+                       self.net_changed.emit()))
+        self._lbl_patch_action = QLabel()
+        self._patch_save = QComboBox()
+        self._patch_save_items = [("ask", "patch_save_ask"), ("new", "patch_save_new"),
+                                  ("copy", "patch_save_copy")]
+        for val, _key in self._patch_save_items:
+            self._patch_save.addItem("", val)
+        self._patch_save.setCurrentIndex(
+            [v for v, _ in self._patch_save_items].index(cfg.patch_save_policy(s)))
+        self._patch_save.currentIndexChanged.connect(
+            lambda i: self._settings.setValue("patches/save_policy", self._patch_save.itemData(i)))
+        self._lbl_patch_save = QLabel()
+        self._patch_save_hint = QLabel(); self._patch_save_hint.setObjectName("hint")
+        self._patch_save_hint.setWordWrap(True)
+        self._net_hosts = QLabel(); self._net_hosts.setObjectName("hint")
+        self._net_hosts.setWordWrap(True)
+        v.addWidget(self._net_intro)
+        for r in (_row(self._lbl_net_catalogue, self._net_catalogue),
+                  _row(self._lbl_net_startup, self._net_startup),
+                  _row(self._lbl_net_tabs, self._net_tabs),
+                  _row(self._lbl_patch_action, self._patch_action),
+                  _row(self._lbl_patch_save, self._patch_save)):
+            v.addWidget(r)
+        v.addWidget(self._patch_save_hint)
+        v.addWidget(self._net_hosts)
+        return w
+
+    def _on_net_catalogue(self, on: bool) -> None:
+        self._settings.setValue("net/catalogue", on)
+        self._settings.setValue("net/asked", True)
+        self.net_changed.emit()
+
+    def _on_net_tabs(self, on: bool) -> None:
+        self._settings.setValue("net/catalogue_tabs", on)
+        self.net_changed.emit()
+
+    def sync_net(self) -> None:
+        """Re-read what the Internet question (or a page's "turn on" button) wrote."""
+        for box, on in ((self._autoupdate, cfg.check_updates(self._settings)),
+                        (self._net_catalogue, cfg.catalogue_enabled(self._settings))):
+            box.blockSignals(True); box.setChecked(on); box.blockSignals(False)
 
     def set_update_status(self, key: str | None, **fmt) -> None:
         """The line under the update button. Kept as a KEY, not a sentence, so a
@@ -2400,8 +2515,20 @@ class SettingsPage(QWidget):
         lang = cfg.language(self._settings)
         t = lambda k: cfg.tr(lang, k)
         for i, key in enumerate(("cat_general", "cat_bios", "cat_graphics", "cat_audio",
-                                 "cat_controls", "cat_hotkeys")):
+                                 "cat_controls", "cat_hotkeys", "cat_net")):
             self._cats.item(i).setText(t(key))
+        self._net_intro.setText(t("inet_settings_intro"))
+        self._lbl_net_catalogue.setText(t("inet_catalogue"))
+        self._lbl_net_startup.setText(t("inet_startup"))
+        self._lbl_net_tabs.setText(t("inet_tabs"))
+        self._lbl_patch_action.setText(t("patch_action"))
+        self._lbl_patch_save.setText(t("patch_save"))
+        self._patch_save_hint.setText(t("patch_save_hint"))
+        self._net_hosts.setText(t("inet_hosts"))
+        for box, items in ((self._patch_action, self._patch_action_items),
+                           (self._patch_save, self._patch_save_items)):
+            for i, (_val, key) in enumerate(items):
+                box.setItemText(i, t(key))
         self._resume_banner.setText("▶  " + t("m_resume"))
         self._hk_intro.setText(t("hotkeys_hint"))
         self._hk_restore.setText(t("restore"))
@@ -2498,6 +2625,552 @@ class SettingsPage(QWidget):
             self._player_sel.setItemText(i, t("player_n").format(n=i + 1))
         self._refresh_pad_state()
         self._refresh_conflicts()
+
+
+# ---------------------------------------------------------------- online catalogue
+# Two pages in the sidebar, "Homebrew" and "Patches", fed by ngpc_catalogue (the
+# site's own public lists) and ngpc_patches (installing, copies, saves). Neither page
+# touches the network: they ask the Shell, which owns the threads, the settings and
+# the consent, and which answers through _CatalogueHub.
+class _CatalogueHub(QObject):
+    """Where the catalogue's threads land -- one per session, never parented, for the
+    same reason as _UpdateHub."""
+    lists_done = pyqtSignal(object, object, str, bool)   # games|None, patches|None, error, manual
+    image_done = pyqtSignal(str, str)                    # url, cached path ("" = failed)
+    patch_done = pyqtSignal(str, object, str)            # patch id, bytes|None, error
+    fingerprints_done = pyqtSignal(object)               # {rom path: set of CRC32}
+
+
+_cat_hub_obj: _CatalogueHub | None = None
+
+
+def _cat_emit(signal, *args) -> None:
+    """From a worker thread. The hub dies with the QApplication: a request still
+    running when the app closes has nobody left to tell, and that is all."""
+    try:
+        signal.emit(*args)
+    except RuntimeError:
+        pass
+
+
+def _patch_label(settings, kind: str, label: str) -> str:
+    """A patch's short name as the player reads it: the site's own words for a
+    translation ("French 1.0"), the interface's for the rest."""
+    lang = cfg.language(settings)
+    if kind == "scores":
+        return cfg.tr(lang, "catl_label_scores")
+    return label if label and label != "Patch" else cfg.tr(lang, "catl_label_patch")
+
+
+def _cat_hub() -> _CatalogueHub:
+    global _cat_hub_obj
+    from PyQt6 import sip
+    if _cat_hub_obj is None or sip.isdeleted(_cat_hub_obj):
+        _cat_hub_obj = _CatalogueHub()
+    return _cat_hub_obj
+
+
+def _pixel_art(img: QImage, max_w: int) -> QPixmap:
+    """A screenshot enlarged with SHARP pixels: the largest whole multiple that fits
+    `max_w`, shrunk only when even x1 is too wide."""
+    if img.isNull():
+        return QPixmap()
+    k = max(1, max_w // max(1, img.width()))
+    w, h = img.width() * k, img.height() * k
+    if w > max_w:
+        w, h = max_w, round(img.height() * max_w / img.width())
+    return QPixmap.fromImage(img).scaled(
+        w, h, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.FastTransformation)
+
+
+class _CatalogueHeader(QWidget):
+    """Title, a line saying what this page is, the state of the list, a Refresh button,
+    and -- while the catalogue is off -- the switch to turn it on."""
+    refresh_requested = pyqtSignal()
+    enable_requested = pyqtSignal()
+
+    def __init__(self) -> None:
+        super().__init__()
+        v = QVBoxLayout(self); v.setContentsMargins(0, 0, 0, 0); v.setSpacing(6)
+        head = FlowLayout(hspace=6, vspace=6)
+        self.title = QLabel(); self.title.setObjectName("pageTitle")
+        head.addWidget(self.title); head.addStretch()
+        self.refresh = QPushButton(); self.refresh.setObjectName("ghost")
+        self.refresh.clicked.connect(self.refresh_requested.emit)
+        head.addWidget(self.refresh)
+        v.addLayout(head)
+        self.intro = QLabel(); self.intro.setObjectName("hint"); self.intro.setWordWrap(True)
+        v.addWidget(self.intro)
+        self.off = QFrame(); self.off.setObjectName("card")
+        o = QHBoxLayout(self.off); o.setContentsMargins(12, 8, 12, 8)
+        self.off_text = QLabel(); self.off_text.setWordWrap(True)
+        self.off_btn = QPushButton(); self.off_btn.setObjectName("primary")
+        self.off_btn.clicked.connect(self.enable_requested.emit)
+        o.addWidget(self.off_text, 1); o.addWidget(self.off_btn)
+        v.addWidget(self.off)
+        self.status = QLabel(); self.status.setObjectName("hint"); self.status.setWordWrap(True)
+        self.status.setStyleSheet("font-size:11px;")
+        v.addWidget(self.status)
+
+
+class _HomebrewCard(QFrame):
+    clicked = pyqtSignal(str)
+
+    def __init__(self, game, mark: str, t) -> None:
+        super().__init__()
+        self.setObjectName("card")
+        self.slug = game.slug
+        w, h = _art_size(176)
+        self.setFixedWidth(w + 16)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip(game.page)
+        lay = QVBoxLayout(self); lay.setContentsMargins(8, 8, 8, 10); lay.setSpacing(6)
+        self.art = _ArtLabel(w, h)
+        lay.addWidget(self.art, 0, Qt.AlignmentFlag.AlignHCenter)
+        name = QLabel(game.name); name.setObjectName("cardName"); name.setWordWrap(True)
+        name.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
+        name.setFixedHeight(2 * name.fontMetrics().lineSpacing() + 6)
+        lay.addWidget(name)
+        bits = [x for x in (game.author, ("v" + game.version) if game.version else "") if x]
+        sub = QLabel(" · ".join(bits)); sub.setObjectName("hint")
+        sub.setStyleSheet("font-size:11px;"); sub.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        lay.addWidget(sub)
+        if mark:
+            badge = QLabel(t("catl_new" if mark == "new" else "catl_updated"))
+            badge.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+            badge.setStyleSheet(f"color:{PALETTE.accent}; font-weight:700; font-size:11px;")
+            lay.addWidget(badge)
+
+    def set_image(self, img: QImage) -> None:
+        if not img.isNull():
+            self.art.set_image(img)
+
+    def mousePressEvent(self, e) -> None:  # type: ignore[override]
+        if e.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit(self.slug)
+
+
+class HomebrewPage(QWidget):
+    """The games whose authors listed them for the site's cartridge store: a grid of
+    cards, a sheet per game, and a button to the game's page on the site."""
+    refresh_requested = pyqtSignal()
+    enable_requested = pyqtSignal()
+    link_requested = pyqtSignal(str)
+    images_wanted = pyqtSignal(object)       # [urls] the page is about to show
+
+    def __init__(self, settings) -> None:
+        super().__init__()
+        self.setObjectName("page")
+        self._settings = settings
+        self._games: list = []
+        self._marks: dict[str, str] = {}
+        self._images: dict[str, QImage] = {}
+        self._cards: dict[str, _HomebrewCard] = {}
+        self._sheet_pics: dict[str, QLabel] = {}
+        self._current: str | None = None
+        root = QVBoxLayout(self); root.setContentsMargins(28, 22, 28, 16); root.setSpacing(10)
+        self.header = _CatalogueHeader()
+        self.header.refresh_requested.connect(self.refresh_requested.emit)
+        self.header.enable_requested.connect(self.enable_requested.emit)
+        root.addWidget(self.header)
+        self._views = QStackedWidget()
+        self._grid_scroll = QScrollArea(); self._grid_scroll.setWidgetResizable(True)
+        self._grid_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._sheet_scroll = QScrollArea(); self._sheet_scroll.setWidgetResizable(True)
+        self._sheet_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._views.addWidget(self._grid_scroll); self._views.addWidget(self._sheet_scroll)
+        root.addWidget(self._views, 1)
+        self._status = ("", {})
+        self._enabled = False
+        self.retranslate()
+
+    def _t(self, key: str) -> str:
+        return cfg.tr(cfg.language(self._settings), key)
+
+    def set_enabled(self, on: bool) -> None:
+        self._enabled = on
+        self.header.off.setVisible(not on)
+        self.header.refresh.setVisible(on)
+
+    def set_status(self, key: str, **fmt) -> None:
+        self._status = (key, fmt)
+        self.header.status.setText(self._t(key).format(**fmt) if key else "")
+
+    def set_data(self, games: list, marks: dict[str, str]) -> None:
+        self._games = list(games)
+        self._marks = {k[2:]: v for k, v in marks.items() if k.startswith("g:")}
+        self._build_grid()
+        if self._current is not None:
+            if any(g.slug == self._current for g in self._games):
+                self._open(self._current)
+            else:
+                self._back()
+
+    def unseen(self) -> int:
+        return len(self._marks)
+
+    def set_image(self, url: str, path: str) -> None:
+        img = QImage(path) if path else QImage()
+        if img.isNull():
+            return
+        self._images[url] = img
+        for g in self._games:
+            if g.images and g.images[0] == url and g.slug in self._cards:
+                self._cards[g.slug].set_image(img)
+        pic = self._sheet_pics.get(url)
+        if pic is not None:
+            pic.setPixmap(_pixel_art(img, 320))
+
+    def _build_grid(self) -> None:
+        host = QWidget(); host.setObjectName("page")
+        self._cards = {}
+        if not self._games:
+            lay = QVBoxLayout(host)
+            empty = QLabel(self._t("catl_empty" if self._enabled else "catl_off_empty"))
+            empty.setObjectName("hint"); empty.setWordWrap(True)
+            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lay.addWidget(empty); lay.addStretch()
+        else:
+            outer = QVBoxLayout(host); outer.setContentsMargins(0, 0, 0, 0)
+            flow = FlowLayout(hspace=12, vspace=12)
+            want = []
+            for g in self._games:
+                card = _HomebrewCard(g, self._marks.get(g.slug, ""), self._t)
+                card.clicked.connect(self._open)
+                if g.images:
+                    img = self._images.get(g.images[0])
+                    if img is not None:
+                        card.set_image(img)
+                    else:
+                        want.append(g.images[0])
+                self._cards[g.slug] = card
+                flow.addWidget(card)
+            outer.addLayout(flow); outer.addStretch()
+            if want:
+                self.images_wanted.emit(want)
+        self._grid_scroll.setWidget(host)
+
+    def _open(self, slug: str) -> None:
+        g = next((x for x in self._games if x.slug == slug), None)
+        if g is None:
+            return
+        self._current = slug
+        self._sheet_pics = {}
+        host = QWidget(); host.setObjectName("page")
+        lay = QVBoxLayout(host); lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(10)
+        back = QPushButton("‹  " + self._t("catl_back")); back.setObjectName("ghost")
+        back.clicked.connect(self._back)
+        lay.addWidget(back, 0, Qt.AlignmentFlag.AlignLeft)
+        title = QLabel(g.name); title.setObjectName("pageTitle"); title.setWordWrap(True)
+        title.setTextFormat(Qt.TextFormat.PlainText)
+        lay.addWidget(title)
+        bits = [x for x in (g.author, ("v" + g.version) if g.version else "", g.added) if x]
+        if bits:
+            s = QLabel(" · ".join(bits)); s.setObjectName("hint"); lay.addWidget(s)
+        shots = FlowLayout(hspace=12, vspace=12)
+        want = []
+        for url in g.images:
+            pic = QLabel()
+            img = self._images.get(url)
+            if img is not None:
+                pic.setPixmap(_pixel_art(img, 320))
+            else:
+                pic.setFixedSize(*_art_size(320)); want.append(url)
+            self._sheet_pics[url] = pic
+            shots.addWidget(pic)
+        lay.addLayout(shots)
+        for txt in (g.blurb, g.description if g.description != g.blurb else ""):
+            if txt:
+                lbl = QLabel(txt); lbl.setWordWrap(True); lbl.setMaximumWidth(680)
+                lbl.setTextFormat(Qt.TextFormat.PlainText)     # somebody else's text: no HTML
+                lay.addWidget(lbl)
+        go = QPushButton(self._t("catl_open_game_page")); go.setObjectName("primary")
+        go.clicked.connect(lambda: self.link_requested.emit(g.page))
+        lay.addWidget(go, 0, Qt.AlignmentFlag.AlignLeft)
+        url = QLabel(g.page); url.setObjectName("hint"); url.setTextFormat(Qt.TextFormat.PlainText)
+        url.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        lay.addWidget(url)
+        lay.addStretch()
+        self._sheet_scroll.setWidget(host)
+        self._views.setCurrentIndex(1)
+        if want:
+            self.images_wanted.emit(want)
+
+    def _back(self) -> None:
+        self._current = None
+        self._views.setCurrentIndex(0)
+
+    def retranslate(self) -> None:
+        h = self.header
+        h.title.setText(self._t("nav_homebrew"))
+        h.intro.setText(self._t("catl_games_intro"))
+        h.refresh.setText(self._t("catl_refresh"))
+        h.off_text.setText(self._t("catl_off_banner"))
+        h.off_btn.setText(self._t("catl_enable"))
+        self.set_status(*self._status[:1], **self._status[1])
+        self._build_grid()
+        if self._current is not None:
+            self._open(self._current)
+
+
+class PatchesPage(QWidget):
+    """Translations, fixes and leaderboard patches: one card each, what it fits in the
+    player's library, and the two ways to use it (install, or a patched copy)."""
+    refresh_requested = pyqtSignal()
+    enable_requested = pyqtSignal()
+    link_requested = pyqtSignal(str)
+    install_requested = pyqtSignal(str, str, str)   # patch id, ROM path, "install" | "copy"
+    pick_rom_requested = pyqtSignal(str)            # patch id: "use another ROM..."
+    uninstall_requested = pyqtSignal(str, str)      # patch id, ROM path
+    activate_requested = pyqtSignal(str, str)       # patch id, ROM path
+
+    def __init__(self, settings) -> None:
+        super().__init__()
+        self.setObjectName("page")
+        self._settings = settings
+        self._patches: list = []
+        self._marks: dict[str, str] = {}
+        self._fits: dict[str, list[str]] = {}               # patch id -> ROMs it fits
+        self._installed: dict[str, list[tuple[str, bool]]] = {}   # id -> [(ROM, active)]
+        self._scanning = False
+        root = QVBoxLayout(self); root.setContentsMargins(28, 22, 28, 16); root.setSpacing(10)
+        self.header = _CatalogueHeader()
+        self.header.refresh_requested.connect(self.refresh_requested.emit)
+        self.header.enable_requested.connect(self.enable_requested.emit)
+        root.addWidget(self.header)
+        bar = FlowLayout(hspace=8, vspace=6)
+        self._filter = QComboBox()
+        for _ in range(4):
+            self._filter.addItem("")
+        self._filter.currentIndexChanged.connect(lambda _i: self._build())
+        self._search = QLineEdit(); self._search.setFixedWidth(220)
+        self._search.textChanged.connect(lambda _s: self._build())
+        bar.addWidget(self._filter); bar.addWidget(self._search); bar.addStretch()
+        root.addLayout(bar)
+        self._scroll = QScrollArea(); self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        root.addWidget(self._scroll, 1)
+        self._status = ("", {})
+        self._enabled = False
+        self.retranslate()
+
+    def _t(self, key: str) -> str:
+        return cfg.tr(cfg.language(self._settings), key)
+
+    def set_enabled(self, on: bool) -> None:
+        self._enabled = on
+        self.header.off.setVisible(not on)
+        self.header.refresh.setVisible(on)
+
+    def set_status(self, key: str, **fmt) -> None:
+        self._status = (key, fmt)
+        self.header.status.setText(self._t(key).format(**fmt) if key else "")
+
+    def set_data(self, patches: list, marks: dict[str, str]) -> None:
+        self._patches = list(patches)
+        self._marks = {k[2:]: v for k, v in marks.items() if k.startswith("p:")}
+        self._build()
+
+    def set_library(self, fits: dict[str, list[str]], installed: dict[str, list[tuple[str, bool]]],
+                    scanning: bool = False) -> None:
+        self._fits, self._installed, self._scanning = fits, installed, scanning
+        self._build()
+
+    def unseen(self) -> int:
+        return len(self._marks)
+
+    def _visible(self) -> list:
+        f = self._filter.currentIndex()
+        q = self._search.text().strip().casefold()
+        out = []
+        for p in self._patches:
+            if f == 1 and p.kind != "translation":
+                continue
+            if f == 2 and p.kind != "scores":
+                continue
+            if f == 3 and not (self._fits.get(p.id) or self._installed.get(p.id)):
+                continue
+            if q and q not in f"{p.game} {p.language} {p.author}".casefold():
+                continue
+            out.append(p)
+        return out
+
+    def _build(self) -> None:
+        host = QWidget(); host.setObjectName("page")
+        lay = QVBoxLayout(host); lay.setContentsMargins(0, 0, 0, 0); lay.setSpacing(8)
+        shown = self._visible()
+        if not shown:
+            empty = QLabel(self._t("catl_empty" if self._enabled or self._patches else "catl_off_empty"))
+            empty.setObjectName("hint"); empty.setWordWrap(True)
+            lay.addWidget(empty)
+        copy_first = cfg.patch_default_action(self._settings) == cfg.PATCH_COPY
+        for p in shown:
+            lay.addWidget(self._card(p, copy_first))
+        lay.addStretch()
+        self._scroll.setWidget(host)
+
+    def _card(self, p, copy_first: bool) -> QFrame:
+        t = self._t
+        card = QFrame(); card.setObjectName("card")
+        v = QVBoxLayout(card); v.setContentsMargins(14, 10, 14, 10); v.setSpacing(4)
+        top = QHBoxLayout(); top.setSpacing(8)
+        name = QLabel(p.game); name.setTextFormat(Qt.TextFormat.PlainText)
+        name.setStyleSheet("font-weight:600;")
+        top.addWidget(name)
+        kind = QLabel(t("catl_kind_scores" if p.kind == "scores" else "catl_kind_translation"))
+        kind.setObjectName("hint")
+        top.addWidget(kind)
+        mark = self._marks.get(p.id)
+        if mark:
+            b = QLabel(t("catl_new" if mark == "new" else "catl_updated"))
+            b.setStyleSheet(f"color:{PALETTE.accent}; font-weight:700; font-size:11px;")
+            top.addWidget(b)
+        top.addStretch()
+        v.addLayout(top)
+        bits = [x for x in (p.language, ("v" + p.version) if p.version and p.version[0].isdigit() else p.version,
+                            t("catl_by").format(author=p.author) if p.author else "") if x]
+        if bits:
+            s = QLabel(" · ".join(bits)); s.setObjectName("hint"); s.setTextFormat(Qt.TextFormat.PlainText)
+            v.addWidget(s)
+        if p.description:
+            d = QLabel(p.description); d.setWordWrap(True); d.setTextFormat(Qt.TextFormat.PlainText)
+            v.addWidget(d)
+        # where it stands against the player's own games
+        installed = self._installed.get(p.id, [])
+        fits = [r for r in self._fits.get(p.id, []) if r not in {i for i, _ in installed}]
+        state = QLabel(); state.setWordWrap(True); state.setTextFormat(Qt.TextFormat.PlainText)
+        if installed:
+            on = [Path(r).name for r, a in installed if a]
+            state.setText(t("catl_installed_active" if on else "catl_installed_inactive").format(
+                rom=", ".join(on or [Path(r).name for r, _ in installed])))
+        elif fits:
+            state.setText(t("catl_fits").format(rom=", ".join(Path(r).name for r in fits[:3])))
+        elif self._scanning:
+            state.setText(t("catl_scanning"))
+        else:
+            state.setText(t("catl_no_rom"))
+        state.setObjectName("" if (installed or fits) else "hint")
+        v.addWidget(state)
+        btns = FlowLayout(hspace=6, vspace=6)
+        target = fits[0] if fits else (installed[0][0] if installed else "")
+        if target:
+            inst = QPushButton(t("catl_install")); copy = QPushButton(t("catl_make_copy"))
+            inst.setToolTip(t("catl_install_tip")); copy.setToolTip(t("catl_make_copy_tip"))
+            inst.setObjectName("ghost" if copy_first or installed else "primary")
+            copy.setObjectName("primary" if copy_first and not installed else "ghost")
+            inst.clicked.connect(lambda _=False, r=target: self.install_requested.emit(p.id, r, "install"))
+            copy.clicked.connect(lambda _=False, r=target: self.install_requested.emit(p.id, r, "copy"))
+            if not installed:
+                btns.addWidget(inst)
+            btns.addWidget(copy)
+        for rom, active in installed:
+            if not active:
+                b = QPushButton(t("catl_activate")); b.setObjectName("ghost")
+                b.clicked.connect(lambda _=False, r=rom: self.activate_requested.emit(p.id, r))
+                btns.addWidget(b)
+            u = QPushButton(t("catl_uninstall")); u.setObjectName("ghost")
+            u.clicked.connect(lambda _=False, r=rom: self.uninstall_requested.emit(p.id, r))
+            btns.addWidget(u)
+        other = QPushButton(t("catl_pick_rom")); other.setObjectName("ghost")
+        other.setToolTip(t("catl_pick_rom_tip"))
+        other.clicked.connect(lambda: self.pick_rom_requested.emit(p.id))
+        btns.addWidget(other)
+        page = QPushButton(t("catl_open_page")); page.setObjectName("ghost")
+        page.setToolTip(p.page)
+        page.clicked.connect(lambda: self.link_requested.emit(p.page))
+        btns.addWidget(page)
+        btns.addStretch()
+        v.addLayout(btns)
+        return card
+
+    def retranslate(self) -> None:
+        h = self.header
+        h.title.setText(self._t("nav_patches"))
+        h.intro.setText(self._t("catl_patches_intro"))
+        h.refresh.setText(self._t("catl_refresh"))
+        h.off_text.setText(self._t("catl_off_banner"))
+        h.off_btn.setText(self._t("catl_enable"))
+        self._filter.blockSignals(True)
+        for i, k in enumerate(("catl_filter_all", "catl_filter_translation",
+                               "catl_filter_scores", "catl_filter_mine")):
+            self._filter.setItemText(i, self._t(k))
+        self._filter.blockSignals(False)
+        self._search.setPlaceholderText(self._t("search"))
+        self.set_status(*self._status[:1], **self._status[1])
+        self._build()
+
+
+class NetConsentDialog(QDialog):
+    """The one question about the internet, at the first start. Nothing goes online
+    before it is answered: closing it, or "Later", leaves everything off and asks
+    again next time; "Confirm" records the choice, even with both boxes unticked."""
+
+    def __init__(self, parent, settings) -> None:
+        super().__init__(parent)
+        self._settings = settings
+        t = lambda k: cfg.tr(cfg.language(settings), k)
+        self.setWindowTitle(t("inet_title"))
+        self.setModal(False)
+        v = QVBoxLayout(self); v.setSpacing(10)
+        head = QLabel(t("inet_intro")); head.setWordWrap(True)
+        v.addWidget(head)
+        self.updates = QCheckBox(t("inet_updates"))
+        # Someone who used the app before this question existed had the update check
+        # on (it was the default): offer it ticked, so nothing is taken away from them
+        # behind their back -- but it still waits for this answer.
+        self.updates.setChecked(cfg.net_existing_user(settings)
+                                and bool(settings.value("general/check_updates", True, type=bool)))
+        v.addWidget(self.updates)
+        u = QLabel(t("inet_updates_hint")); u.setObjectName("hint"); u.setWordWrap(True)
+        v.addWidget(u)
+        self.catalogue = QCheckBox(t("inet_catalogue"))
+        v.addWidget(self.catalogue)
+        c = QLabel(t("inet_catalogue_hint")); c.setObjectName("hint"); c.setWordWrap(True)
+        v.addWidget(c)
+        later = QLabel(t("inet_change_later")); later.setObjectName("hint"); later.setWordWrap(True)
+        v.addWidget(later)
+        box = QDialogButtonBox()
+        self.ok = box.addButton(t("inet_confirm"), QDialogButtonBox.ButtonRole.AcceptRole)
+        self.later = box.addButton(t("inet_later"), QDialogButtonBox.ButtonRole.RejectRole)
+        box.accepted.connect(self.accept)
+        box.rejected.connect(self.reject)
+        v.addWidget(box)
+        self.resize(520, self.sizeHint().height())
+
+    def accept(self) -> None:  # type: ignore[override]
+        s = self._settings
+        s.setValue("general/check_updates", self.updates.isChecked())
+        s.setValue("net/catalogue", self.catalogue.isChecked())
+        s.setValue("net/asked", True)
+        super().accept()
+
+
+def _ask_patch_save(parent, settings, game: str, label: str,
+                    can_cancel: bool = True) -> str | None:
+    """The original game already has a save: what does the PATCHED game start with?
+    'new' (a new game -- the default button), 'copy' (a copy of that save, the original
+    kept as it is), or None when the box is closed. "Don't ask again" makes the answer
+    the setting (Settings > Internet & catalogue), where it can be changed back."""
+    t = lambda k: cfg.tr(cfg.language(settings), k)
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Icon.Question)
+    box.setWindowTitle(t("psave_title"))
+    box.setText(t("psave_text").format(game=game, patch=label))
+    new = box.addButton(t("psave_new"), QMessageBox.ButtonRole.AcceptRole)
+    copy = box.addButton(t("psave_copy"), QMessageBox.ButtonRole.ActionRole)
+    if can_cancel:                     # making a copy: "Cancel" makes nothing
+        box.addButton(t("psave_cancel"), QMessageBox.ButtonRole.RejectRole)
+    else:                              # starting the game: closing = a new game
+        box.setEscapeButton(new)
+    remember = QCheckBox(t("psave_remember"))
+    box.setCheckBox(remember)
+    box.setDefaultButton(new)
+    box.exec()
+    clicked = box.clickedButton()
+    choice = "new" if clicked is new else "copy" if clicked is copy else None
+    if choice and remember.isChecked():
+        settings.setValue("patches/save_policy", choice)
+    return choice
 
 
 # ---------------------------------------------------------------- in-game menu
@@ -3122,12 +3795,15 @@ class PlayPage(QWidget):
         # uncompressed length -- the archive's file size would be wrong -- and the bytes
         # are handed straight to the session instead of being read twice.
         loaded = rom_loader.load(self._rom_path, softpatch=cfg.soft_patching(self._settings))
-        cap = cfg.flash_capacity_bytes(self._settings, len(loaded.data))
+        image, read_only, save_path, patch_note = self._apply_patch(loaded)
+        cap = cfg.flash_capacity_bytes(self._settings, len(image))
         self.session = NativeSession(
-            rom, rom_bytes=loaded.data,
+            rom, rom_bytes=image,
             # A PATCHED image is read-only like an archive: writing the save back "into
             # the ROM" would write the patch into the clean dump. See core.softpatch.
-            from_archive=loaded.read_only,
+            from_archive=read_only,
+            # ...and its save is its OWN file (see _apply_patch), never the original's.
+            save_path=save_path,
             bios_path=self._bios_path(), real_bios=self._real_bios,
             save_to_rom=mode in (cfg.SAVE_ROM, cfg.SAVE_BOTH),
             sidecar=mode in (cfg.SAVE_SIDECAR, cfg.SAVE_BOTH),
@@ -3164,11 +3840,82 @@ class PlayPage(QWidget):
         self._begin_run()
         # Said every time, not once: an IPS has no checksum, so "which patch is on" is
         # the only thing that tells a broken game from a patch made for another dump.
+        if patch_note:
+            self._flash(*patch_note)
+
+    def _apply_patch(self, loaded) -> tuple[bytes, bool, Path | None, tuple[str, int] | None]:
+        """The game as it will run: (image, read only?, save file or None for the
+        usual one, (message, ms) or None).
+
+        Two sources of patches. One installed from the Patches page (ngpc_patches'
+        registry) wins: it is applied to the CLEAN dump -- the played .ngc with its
+        save blocks erased, when that is what the player has -- so the patched game
+        never inherits the original's save by accident. Otherwise a Game.ips/.bps
+        beside the ROM (core.softpatch, already applied by the loader).
+
+        Either way a patched game saves to its OWN file, saves/<game>.<patch>.flash:
+        a translation and the original must never share one (playing the original
+        again would load the patched game's save, and write it into its .ngc)."""
         lang = cfg.language(self._settings)
+        t = lambda k: cfg.tr(lang, k)
+        rom = self._rom_path
+        try:
+            orig_save = ns.default_save_path(rom)
+        except RuntimeError:
+            orig_save = None           # the session raises the real error just after
+        registry = ngpc_patches.default_registry()
+        act = registry.active(rom)
+        if act is not None:
+            pid, info = act
+            raw = (rom_loader.load(rom, softpatch=False).data
+                   if loaded.patch is not None else loaded.data)
+            m = ngpc_patches.match(raw, info.get("base_crc"))
+            label = _patch_label(self._settings, info.get("kind", ""), info.get("label") or "")
+            try:
+                image = ngpc_patches.apply(m.clean if m else raw, registry.patch_bytes(info),
+                                           info.get("target_crc"))
+            except (OSError, ValueError, softpatch.PatchError) as exc:
+                # Refused: the ORIGINAL game, with its own save -- and said so.
+                return raw, loaded.from_archive, None, (
+                    t("patch_refused").format(why=f"{label}: {exc}"), 6000)
+            sp = self._patch_save(registry, rom, raw, m.clean if m else None, orig_save,
+                                  info.get("save_key") or "patch",
+                                  info.get("game") or rom.stem, label)
+            return image, True, sp, (t("patch_active").format(
+                patch=label, save=sp.name if sp else "—"), 4000)
         if loaded.patch is not None:
-            self._flash(cfg.tr(lang, "patch_applied").format(name=loaded.patch.name), 3000)
-        elif loaded.patch_error:
-            self._flash(cfg.tr(lang, "patch_refused").format(why=loaded.patch_error), 6000)
+            sp = self._patch_save(registry, rom, loaded.data, None, orig_save, "patch",
+                                  rom.stem, loaded.patch.name)
+            return loaded.data, True, sp, (t("patch_active").format(
+                patch=loaded.patch.name, save=sp.name if sp else "—"), 4000)
+        if loaded.patch_error:
+            return loaded.data, loaded.read_only, None, (
+                t("patch_refused").format(why=loaded.patch_error), 6000)
+        return loaded.data, loaded.read_only, None, None
+
+    def _patch_save(self, registry, rom: Path, raw: bytes, clean: bytes | None,
+                    orig_save: Path | None, key: str, game: str, label: str) -> Path | None:
+        """The patched game's own save file, and -- the first time, when the original
+        game already has a save -- what it starts with: the player's choice, or the
+        setting (Settings > Internet & catalogue). The original is only ever READ."""
+        if orig_save is None:
+            return None
+        sp = ngpc_patches.save_path(orig_save, key)
+        if sp.exists():
+            return sp
+        choice = registry.save_choice(rom, key)
+        if choice is None:
+            if not ngpc_patches.original_has_save(raw, clean, orig_save):
+                return sp              # nothing to carry over: nothing to ask
+            policy = cfg.patch_save_policy(self._settings)
+            choice = policy if policy != "ask" else _ask_patch_save(
+                self, self._settings, game, label, can_cancel=False)
+            # Closing the box is the safe answer: a new game, the original untouched.
+            choice = choice or "new"
+            registry.set_save_choice(rom, key, choice)
+        if choice == "copy":
+            ngpc_patches.snapshot_original_save(raw, clean, orig_save, sp)
+        return sp
 
     def start_bios(self) -> None:
         """Boot the BIOS with NO cartridge -- the console's own screen (language,
@@ -6078,10 +6825,20 @@ class Shell(QMainWindow):
         self._nav_set = QPushButton(); self._nav_set.setObjectName("rail"); self._nav_set.setCheckable(True)
         self._nav_lib.clicked.connect(lambda: self._go(0))
         self._nav_set.clicked.connect(lambda: self._go(1))
+        # The online catalogue's two pages (see _cat_setup). Their visibility is a
+        # setting, so they are NOT in _rail_hideable: _cat_tabs_visible owns it.
+        self._nav_home = QPushButton(); self._nav_home.setObjectName("rail")
+        self._nav_home.setCheckable(True)
+        self._nav_home.clicked.connect(lambda: self._go(3))
+        self._nav_patch = QPushButton(); self._nav_patch.setObjectName("rail")
+        self._nav_patch.setCheckable(True)
+        self._nav_patch.clicked.connect(lambda: self._go(4))
         self._nav_dbg = QPushButton(); self._nav_dbg.setObjectName("rail")
         self._nav_dbg.clicked.connect(self._open_debug)
         rlay.addWidget(self._nav_resume)
-        rlay.addWidget(self._nav_lib); rlay.addWidget(self._nav_set)
+        rlay.addWidget(self._nav_lib)
+        rlay.addWidget(self._nav_home); rlay.addWidget(self._nav_patch)
+        rlay.addWidget(self._nav_set)
         rlay.addWidget(self._nav_dbg)
         rlay.addStretch()
         self._ver = QLabel(f"{ngpc_update.display_version()} · native core")
@@ -6103,6 +6860,10 @@ class Shell(QMainWindow):
         self._stack.addWidget(self.library)
         self._stack.addWidget(self.settings)
         self._stack.addWidget(self.play)
+        self.homebrew = HomebrewPage(self._settings)
+        self.patches = PatchesPage(self._settings)
+        self._stack.addWidget(self.homebrew)      # 3
+        self._stack.addWidget(self.patches)       # 4
         root.addWidget(self._stack, 1)
         self.setCentralWidget(central)
 
@@ -6154,6 +6915,8 @@ class Shell(QMainWindow):
         hub.downloaded.connect(self._on_update_downloaded)
         hub.download_failed.connect(self._on_update_download_failed)
         self.settings.update_check_requested.connect(lambda: self._start_update_check(True))
+        self._launched_with_rom = bool(rom)
+        self._cat_setup()
 
         # Follow the OS live: on "system", flipping Windows to light repaints the
         # app immediately rather than at the next launch. Qt 6.5+; harmless if the
@@ -6255,6 +7018,7 @@ class Shell(QMainWindow):
         super().showEvent(e)
         # Now that the window has real decorations, re-check it fits the screen.
         self.fit_to_screen()
+        self._maybe_ask_net()
         # Say it ONCE, and only when settings really came back. Restoring somebody's
         # preferences behind their back is nearly as confusing as losing them: they
         # would have no idea why the app knows their BIOS path again.
@@ -6333,6 +7097,8 @@ class Shell(QMainWindow):
         self._rail.setFixedWidth(self._rail_w if show else RAIL_COLLAPSED_W)
         for wdg in self._rail_hideable:
             wdg.setVisible(show)
+        if hasattr(self, "_cat_store"):
+            self._cat_tabs_visible(show)
         self._rail_toggle.setText("‹" if show else "☰")
         if remember:
             self._auto_collapsed = False    # an explicit choice outranks the auto-fold
@@ -6382,6 +7148,8 @@ class Shell(QMainWindow):
         self._nav_text = {
             self._nav_resume: cfg.tr(lang, "m_resume"),
             self._nav_lib: cfg.tr(lang, "library"),
+            self._nav_home: self._cat_nav_label("nav_homebrew", "g"),
+            self._nav_patch: self._cat_nav_label("nav_patches", "p"),
             self._nav_set: cfg.tr(lang, "settings"),
             self._nav_dbg: cfg.tr(lang, "m_debug"),
         }
@@ -6389,6 +7157,8 @@ class Shell(QMainWindow):
         self._fit_rail()               # the new labels may not be the old width
         self.library.retranslate()
         self.settings.retranslate()
+        self.homebrew.retranslate()
+        self.patches.retranslate()
         self.play._refresh_toolbar_tips()   # noqa: SLF001 -- re-translate the bottom toolbar
 
     def _update_rail(self, idx: int) -> None:
@@ -6397,6 +7167,8 @@ class Shell(QMainWindow):
         self._nav_resume.setChecked(idx == 2)
         self._nav_lib.setChecked(idx == 0)
         self._nav_set.setChecked(idx == 1)
+        self._nav_home.setChecked(idx == 3)
+        self._nav_patch.setChecked(idx == 4)
         self.settings.set_resume_visible(playing and idx == 1)
         # Every route between pages passes here (the rail, a launch, a failed launch,
         # the in-game options), and the page is one of the inputs to "is the nav hidden
@@ -6573,6 +7345,423 @@ class Shell(QMainWindow):
             self.close()
             QApplication.quit()
 
+    # ---- the online catalogue (ngpc_catalogue / ngpc_patches) -------------------
+    # Nothing here goes online before the player said yes (cfg.catalogue_enabled):
+    # without it the two pages show the last lists kept on disk, if any, and a switch.
+    # The threads land on _CatalogueHub; the pages never touch the network.
+    CATALOGUE_DELAY_MS = 6000
+
+    def _cat_setup(self) -> None:
+        global PATCH_LOOKUP
+        self._cat_store = ngpc_catalogue.default_store()
+        self._cat_registry = ngpc_patches.default_registry()
+        self._cat_games, self._cat_patches, self._cat_fetched = self._cat_store.load()
+        self._cat_marks: dict[str, str] = {}
+        if self._cat_games or self._cat_patches:
+            self._cat_marks = self._cat_store.marks(self._cat_games, self._cat_patches)
+        self._cat_unseen = self._cat_count(self._cat_marks)
+        self._cat_busy = False
+        self._cat_fp_busy = False
+        self._cat_crcs: dict[str, set[int]] | None = None
+        self._cat_scanned: frozenset = frozenset()
+        self._cat_images_pending: set[str] = set()
+        self._cat_downloads: dict[str, tuple[str, str]] = {}
+        hub = _cat_hub()
+        hub.lists_done.connect(self._on_cat_lists)
+        hub.image_done.connect(self._on_cat_image)
+        hub.patch_done.connect(self._on_cat_patch)
+        hub.fingerprints_done.connect(self._on_cat_fingerprints)
+        # WEAK: a module global holding a bound method would keep this window -- and
+        # everything it owns -- alive after it closed (test_palette_lifetime).
+        import weakref
+        method = weakref.WeakMethod(self._patch_lookup)
+
+        def lookup(rom: str):
+            fn = method()
+            return fn(rom) if fn is not None else ([], None)
+        PATCH_LOOKUP = lookup
+        for page in (self.homebrew, self.patches):
+            page.refresh_requested.connect(lambda: self._cat_refresh(True))
+            page.enable_requested.connect(self._cat_enable)
+            page.link_requested.connect(self._cat_open_link)
+        self.homebrew.images_wanted.connect(self._on_cat_images)
+        self.patches.install_requested.connect(self._on_cat_install)
+        self.patches.pick_rom_requested.connect(self._on_cat_pick_rom)
+        self.patches.uninstall_requested.connect(self._on_cat_uninstall)
+        self.patches.activate_requested.connect(self._on_cat_activate)
+        self.library.patch_chosen.connect(self._on_library_patch_chosen)
+        self.settings.net_changed.connect(self._on_net_changed)
+        self._cat_show()
+        if self._cat_fetched:
+            self._cat_status("catl_cached", when=self._cat_when(self._cat_fetched))
+        if cfg.catalogue_enabled(self._settings) and cfg.catalogue_on_startup(self._settings):
+            # PARENTED timer, a few seconds in: never competes with the window coming up.
+            self._cat_timer = QTimer(self)
+            self._cat_timer.setSingleShot(True)
+            self._cat_timer.timeout.connect(lambda: self._cat_refresh(False))
+            self._cat_timer.start(self.CATALOGUE_DELAY_MS)
+
+    @staticmethod
+    def _cat_count(marks: dict[str, str]) -> dict[str, int]:
+        return {"g": sum(k.startswith("g:") for k in marks),
+                "p": sum(k.startswith("p:") for k in marks)}
+
+    @staticmethod
+    def _cat_when(stamp: float) -> str:
+        return datetime.fromtimestamp(stamp).strftime("%Y-%m-%d %H:%M")
+
+    def _cat_status(self, key: str, **fmt) -> None:
+        for page in (self.homebrew, self.patches):
+            page.set_status(key, **fmt)
+
+    def _cat_nav_label(self, key: str, which: str) -> str:
+        lang = cfg.language(self._settings)
+        n = getattr(self, "_cat_unseen", {}).get(which, 0)
+        label = cfg.tr(lang, key)
+        return cfg.tr(lang, "nav_count").format(label=label, n=n) if n else label
+
+    def _cat_relabel(self) -> None:
+        if self._nav_lib not in self._nav_text:
+            return                       # before the first _retranslate: it will do it
+        self._nav_text[self._nav_home] = self._cat_nav_label("nav_homebrew", "g")
+        self._nav_text[self._nav_patch] = self._cat_nav_label("nav_patches", "p")
+        self._fit_rail()
+
+    def _cat_tabs_visible(self, expanded: bool | None = None) -> None:
+        shown = cfg.catalogue_tabs_shown(self._settings)
+        if expanded is None:
+            expanded = self._rail.width() >= 100
+        for b in (self._nav_home, self._nav_patch):
+            b.setVisible(shown and expanded)
+        if not shown and self._stack.currentWidget() in (self.homebrew, self.patches):
+            self._go(0)
+
+    def _cat_show(self) -> None:
+        on = cfg.catalogue_enabled(self._settings)
+        for page in (self.homebrew, self.patches):
+            page.set_enabled(on)
+        self.homebrew.set_data(self._cat_games, self._cat_marks)
+        self.patches.set_data(self._cat_patches, self._cat_marks)
+        self._cat_library_state()
+        self._cat_tabs_visible()
+        self._cat_relabel()
+
+    def _cat_seen(self, which: str) -> None:
+        """The page was opened: what it lists is no longer news. Its badges stay on
+        screen until the next refresh; the count beside its name goes."""
+        if not self._cat_unseen.get(which):
+            return
+        self._cat_store.mark_seen(self._cat_games if which == "g" else [],
+                                  self._cat_patches if which == "p" else [])
+        self._cat_unseen[which] = 0
+        self._cat_relabel()
+
+    # -- consent and settings
+    def _maybe_ask_net(self) -> None:
+        """The Internet question, once, at the first start -- not over a game asked for
+        on the command line, and never in a headless run (it would wait for nobody)."""
+        if getattr(self, "_net_question_done", False):
+            return
+        self._net_question_done = True
+        if (cfg.net_asked(self._settings) or self._launched_with_rom
+                or QApplication.platformName() == "offscreen"):
+            return
+        dlg = NetConsentDialog(self, self._settings)
+        dlg.accepted.connect(self._on_net_consent)
+        self._net_dialog = dlg
+        dlg.show()                       # NOT exec(): see the settings-restored box
+
+    def _on_net_consent(self) -> None:
+        self.settings.sync_net()
+        self._on_net_changed()
+        if self._startup_update_due():
+            self._start_update_check(False)
+
+    def _on_net_changed(self) -> None:
+        was_on = self.homebrew._enabled
+        self._cat_show()
+        if cfg.catalogue_enabled(self._settings) and not was_on:
+            self._cat_refresh(False)
+
+    def _cat_enable(self) -> None:
+        """The switch on the pages themselves: the same as the setting."""
+        self._settings.setValue("net/catalogue", True)
+        self._settings.setValue("net/asked", True)
+        self.settings.sync_net()
+        self._on_net_changed()
+
+    def _cat_open_link(self, url: str) -> None:
+        if ngpc_catalogue.host_ok(url, ngpc_catalogue.LINK_HOSTS):
+            self._open_url(url)
+
+    # -- the lists
+    def _cat_refresh(self, manual: bool) -> None:
+        if self._cat_busy or not cfg.catalogue_enabled(self._settings):
+            return
+        self._cat_busy = True
+        self._cat_status("catl_checking")
+        hub = _cat_hub()
+
+        def work() -> None:
+            games = patches = None
+            errors = []
+            try:
+                games = ngpc_catalogue.fetch_games()
+            except Exception as exc:  # noqa: BLE001 -- offline is a normal answer
+                errors.append(str(exc))
+            try:
+                patches = ngpc_catalogue.fetch_patches()
+            except Exception as exc:  # noqa: BLE001
+                errors.append(str(exc))
+            _cat_emit(hub.lists_done, games, patches, "; ".join(errors), manual)
+        import threading
+        threading.Thread(target=work, name="catalogue", daemon=True).start()
+
+    def _on_cat_lists(self, games, patches, err: str, manual: bool) -> None:
+        self._cat_busy = False
+        if games is None and patches is None:
+            self._cat_status("catl_failed", err=err)
+            return
+        self._cat_store.save(games, patches)
+        self._cat_games, self._cat_patches, self._cat_fetched = self._cat_store.load()
+        self._cat_marks = self._cat_store.marks(self._cat_games, self._cat_patches)
+        self._cat_unseen = self._cat_count(self._cat_marks)
+        self._cat_show()
+        if err:
+            self._cat_status("catl_partial", err=err)
+        else:
+            self._cat_status("catl_fetched", when=self._cat_when(self._cat_fetched))
+        cur = self._stack.currentWidget()
+        if cur is self.homebrew:
+            self._cat_seen("g")
+        elif cur is self.patches:
+            self._cat_seen("p")
+            self._cat_scan_library(force=True)
+
+    def _on_cat_images(self, urls) -> None:
+        todo = []
+        for url in urls:
+            path = self._cat_store.image_path(url)
+            if path.is_file():
+                self.homebrew.set_image(url, str(path))
+            elif url not in self._cat_images_pending and cfg.catalogue_enabled(self._settings):
+                todo.append(url)
+        if not todo:
+            return
+        self._cat_images_pending.update(todo)
+        store, hub = self._cat_store, _cat_hub()
+
+        def work() -> None:
+            for url in todo:
+                try:
+                    path = str(store.fetch_image(url))
+                except Exception:  # noqa: BLE001 -- a missing picture leaves its frame empty
+                    path = ""
+                _cat_emit(hub.image_done, url, path)
+        import threading
+        threading.Thread(target=work, name="catalogue-images", daemon=True).start()
+
+    def _on_cat_image(self, url: str, path: str) -> None:
+        self._cat_images_pending.discard(url)
+        if path:
+            self.homebrew.set_image(url, path)
+
+    # -- which patch fits which game of the library
+    def _cat_scan_library(self, force: bool = False) -> None:
+        roms = list(self.library._all_roms)        # noqa: SLF001
+        key = frozenset(map(str, roms))
+        if self._cat_fp_busy or not roms or not self._cat_patches:
+            return
+        if not force and self._cat_crcs is not None and key == self._cat_scanned:
+            return
+        self._cat_fp_busy = True
+        self._cat_scanned = key
+        self._cat_library_state()
+        hub = _cat_hub()
+
+        def read(rom: Path) -> bytes:
+            return rom_loader.load(rom, softpatch=False).data
+
+        def work() -> None:
+            fp = ngpc_patches.default_fingerprints()
+            out: dict[str, set[int]] = {}
+            for rom in roms:
+                try:
+                    out[str(rom)] = fp.crcs(rom, read)
+                except Exception:  # noqa: BLE001 -- an unreadable ROM simply fits nothing
+                    continue
+            try:
+                fp.save()
+            except OSError:
+                pass        # only a cache: the next visit recomputes it
+            _cat_emit(hub.fingerprints_done, out)
+        import threading
+        threading.Thread(target=work, name="catalogue-fingerprints", daemon=True).start()
+
+    def _on_cat_fingerprints(self, crcs) -> None:
+        self._cat_fp_busy = False
+        self._cat_crcs = crcs
+        self._cat_library_state()
+
+    def _cat_library_state(self) -> None:
+        crcs = self._cat_crcs or {}
+        fits: dict[str, list[str]] = {}
+        installed: dict[str, list[tuple[str, bool]]] = {}
+        for p in self._cat_patches:
+            if p.base_crc is not None:
+                fits[p.id] = sorted(r for r, c in crcs.items() if p.base_crc in c)
+            rows = []
+            for rom in self._cat_registry.roms_with(p.id):
+                act = self._cat_registry.active(Path(rom))
+                rows.append((rom, act is not None and act[0] == p.id))
+            if rows:
+                installed[p.id] = rows
+        self.patches.set_library(fits, installed, self._cat_fp_busy)
+
+    def _patch_lookup(self, rom: str):
+        inst = self._cat_registry.installed(Path(rom))
+        act = self._cat_registry.active(Path(rom))
+        return ([(pid, _patch_label(self._settings, info.get("kind", ""), info.get("label") or ""))
+                 for pid, info in inst.items()],
+                act[0] if act else None)
+
+    def _cat_changed_installs(self) -> None:
+        self._cat_library_state()
+        self.library._rebuild()                     # noqa: SLF001 -- the subtitles
+
+    # -- installing, copies
+    def _cat_patch(self, pid: str):
+        return next((p for p in self._cat_patches if p.id == pid), None)
+
+    def _on_cat_install(self, pid: str, rom: str, how: str) -> None:
+        p = self._cat_patch(pid)
+        if p is None or pid in self._cat_downloads:
+            return
+        if not cfg.catalogue_enabled(self._settings):
+            self.patches.set_status("catl_need_enable")
+            return
+        self._cat_downloads[pid] = (rom, how)
+        self.patches.set_status("catl_downloading", game=p.game)
+        hub = _cat_hub()
+
+        def work() -> None:
+            try:
+                data = ngpc_catalogue.fetch_patch(p)
+            except Exception as exc:  # noqa: BLE001 -- reported on the page
+                _cat_emit(hub.patch_done, pid, None, str(exc))
+                return
+            _cat_emit(hub.patch_done, pid, data, "")
+        import threading
+        threading.Thread(target=work, name="catalogue-patch", daemon=True).start()
+
+    def _on_cat_patch(self, pid: str, data, err: str) -> None:
+        rom, how = self._cat_downloads.pop(pid, ("", ""))
+        p = self._cat_patch(pid)
+        if p is None or not rom:
+            return
+        if data is None:
+            self.patches.set_status("catl_download_failed", err=err)
+            return
+        try:
+            raw = rom_loader.load(Path(rom), softpatch=False).data
+            m = ngpc_patches.match(raw, p.base_crc)
+            # Tried NOW, before anything is kept: a patch that does not apply to this
+            # game is refused here, not discovered at the next launch.
+            image = ngpc_patches.apply(m.clean if m else raw, data, p.target_crc)
+        except Exception as exc:  # noqa: BLE001 -- reported on the page
+            self.patches.set_status("catl_apply_failed", err=str(exc))
+            return
+        if how == cfg.PATCH_INSTALL:
+            self._cat_registry.install(Path(rom), p, data, m.kind if m else "manual")
+            self.patches.set_status("catl_installed_ok", rom=Path(rom).name,
+                                    patch=_patch_label(self._settings, p.kind, p.label))
+            self._cat_changed_installs()
+        else:
+            self._cat_make_copy(p, Path(rom), raw, m, image)
+
+    def _cat_make_copy(self, p, rom: Path, raw: bytes, m, image: bytes) -> None:
+        clean = m.clean if m else None
+        label = _patch_label(self._settings, p.kind, p.label)
+        try:
+            orig_save = ns.default_save_path(rom)
+        except RuntimeError:
+            orig_save = None
+        blocks = None
+        if orig_save is not None and ngpc_patches.original_has_save(raw, clean, orig_save):
+            policy = cfg.patch_save_policy(self._settings)
+            choice = policy if policy != "ask" else _ask_patch_save(
+                self, self._settings, p.game, label)
+            if choice is None:
+                return                   # closed: nothing made
+            if choice == "copy":
+                blocks = ngpc_patches.original_save_blocks(raw, clean, orig_save)
+        dest = ngpc_patches.copy_name(rom, label)
+        try:
+            ngpc_patches.write_copy(dest, image, blocks)
+        except OSError as exc:
+            self.patches.set_status("catl_copy_failed", err=str(exc))
+            return
+        self.patches.set_status("catl_copy_ok", path=str(dest))
+        self.library.reload()
+
+    def _on_cat_pick_rom(self, pid: str) -> None:
+        """A game the page did not recognise (another dump, another folder): the
+        player picks it, and is told plainly when it is not the one the patch is for."""
+        p = self._cat_patch(pid)
+        if p is None:
+            return
+        lang = cfg.language(self._settings)
+        t = lambda k: cfg.tr(lang, k)
+        d = self.library._rom_dir()                  # noqa: SLF001
+        path, _ = QFileDialog.getOpenFileName(
+            self, t("catl_pick_title").format(game=p.game), str(d or ""),
+            "NGPC ROMs (*.ngc *.ngp *.npc *.zip *.7z);;All (*)")
+        if not path:
+            return
+        path = choose_game_in_archive(self, path, lang)
+        if not path:
+            return
+        try:
+            raw = rom_loader.load(Path(path), softpatch=False).data
+        except Exception as exc:  # noqa: BLE001
+            self.patches.set_status("catl_apply_failed", err=str(exc))
+            return
+        m = ngpc_patches.match(raw, p.base_crc)
+        box = QMessageBox(self)
+        box.setWindowTitle(t("catl_pick_title").format(game=p.game))
+        if m is None:
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setText(t("catl_mismatch").format(
+                rom=Path(path).name, crc=f"{zlib.crc32(raw):08X}",
+                want=f"{p.base_crc:08X}" if p.base_crc is not None else "?"))
+        else:
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setText(t("catl_pick_ok").format(
+                rom=Path(path).name, patch=_patch_label(self._settings, p.kind, p.label)))
+        inst = box.addButton(t("catl_install"), QMessageBox.ButtonRole.AcceptRole)
+        copy = box.addButton(t("catl_make_copy"), QMessageBox.ButtonRole.ActionRole)
+        cancel = box.addButton(t("psave_cancel"), QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel if m is None else inst)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is inst:
+            self._on_cat_install(pid, path, cfg.PATCH_INSTALL)
+        elif clicked is copy:
+            self._on_cat_install(pid, path, cfg.PATCH_COPY)
+
+    def _on_cat_uninstall(self, pid: str, rom: str) -> None:
+        self._cat_registry.uninstall(Path(rom), pid)
+        self.patches.set_status("catl_uninstalled", rom=Path(rom).name)
+        self._cat_changed_installs()
+
+    def _on_cat_activate(self, pid: str, rom: str) -> None:
+        self._cat_registry.set_active(Path(rom), pid)
+        self._cat_changed_installs()
+
+    def _on_library_patch_chosen(self, rom: str, pid: str) -> None:
+        self._cat_registry.set_active(Path(rom), pid or None)
+        self._cat_changed_installs()
+
     def _go(self, idx: int) -> None:
         # Leaving the game for a menu SUSPENDS it (paused, still loaded) so the
         # player can come back with Resume -- only "Quit to library" unloads it.
@@ -6582,6 +7771,11 @@ class Shell(QMainWindow):
         if idx == 2 and self.play.machine is not None:
             self.play.resume_play()
         self._update_rail(idx)
+        if idx == 3:
+            self._cat_seen("g")
+        elif idx == 4:
+            self._cat_seen("p")
+            self._cat_scan_library()
 
     def open_from_another_launch(self, rom_str: str) -> None:
         """A second launch (a ROM double-clicked in the file manager) handed us its file:
@@ -7595,6 +8789,8 @@ class Shell(QMainWindow):
         self.library._settings = s
         self.settings._settings = s
         self.play._settings = s
+        self.homebrew._settings = s
+        self.patches._settings = s
 
     def _sync_fullscreen_chrome(self) -> None:
         """In fullscreen, optionally hide the sidebar and player toolbar so the game gets

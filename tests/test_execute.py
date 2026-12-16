@@ -2808,7 +2808,7 @@ class ExecuteNextTests(unittest.TestCase):
             self.assertTrue(result.after_cpu.flags.vf)
             self.assertTrue(result.after_cpu.flags.cf)
 
-    def test_execute_prefixed_long_set_bit_updates_register_only(self) -> None:
+    def test_execute_prefixed_long_set_bit_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             rom_path = Path(tmpdir) / "demo.ngc"
             self._write_demo_rom(rom_path, 0x002699D8, b"\xE8\x31\x06")
@@ -2821,20 +2821,12 @@ class ExecuteNextTests(unittest.TestCase):
 
             result = build_execute_next(base_view, cpu_state=seeded_cpu)
 
-            self.assertEqual(result.status, "executed")
+            # CPU-627 (conformite/, 2026-12-15) : BIT/RES/SET/CHG/TSET #4,r n'ont PAS
+            # de forme mot long (colonne barrée, Toshiba). Ce test figeait leur exécution.
+            self.assertEqual(result.status, "silicon-undefined")
             self.assertEqual(result.decode.assembly, "set 6, XWA")
-            self.assertEqual(result.written_registers, ("XWA", "PC"))
-            assert result.after_cpu is not None
-            self.assertEqual(result.after_cpu.regs.xwa, 0x00000040)
-            self.assertEqual(result.after_cpu.pc, 0x002699DB)
-            self.assertTrue(result.after_cpu.flags.sf)
-            self.assertFalse(result.after_cpu.flags.zf)
-            self.assertTrue(result.after_cpu.flags.vf)
-            self.assertFalse(result.after_cpu.flags.hf)
-            self.assertTrue(result.after_cpu.flags.cf)
-            self.assertTrue(result.after_cpu.flags.nf)
 
-    def test_execute_prefixed_long_tset_updates_zero_from_old_bit(self) -> None:
+    def test_execute_prefixed_long_tset_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             rom_path = Path(tmpdir) / "demo.ngc"
             self._write_demo_rom(rom_path, 0x002699E1, b"\xE8\x34\x06")
@@ -2847,21 +2839,10 @@ class ExecuteNextTests(unittest.TestCase):
 
             result = build_execute_next(base_view, cpu_state=seeded_cpu)
 
-            self.assertEqual(result.status, "executed")
+            # CPU-627 (conformite/, 2026-12-15) : BIT/RES/SET/CHG/TSET #4,r n'ont PAS
+            # de forme mot long (colonne barrée, Toshiba). Ce test figeait leur exécution.
+            self.assertEqual(result.status, "silicon-undefined")
             self.assertEqual(result.decode.assembly, "tset 6, XWA")
-            self.assertEqual(result.written_registers, ("XWA", "PC"))
-            assert result.after_cpu is not None
-            self.assertEqual(result.after_cpu.regs.xwa, 0x00000040)
-            self.assertEqual(result.after_cpu.pc, 0x002699E4)
-            self.assertFalse(result.after_cpu.flags.sf)
-            self.assertTrue(result.after_cpu.flags.zf)
-            self.assertTrue(result.after_cpu.flags.vf)
-            self.assertFalse(result.after_cpu.flags.cf)
-            # TSET writes H = 1 and N = 0 (Toshiba symbol row `x * 1 x 0 -`).
-            # This test used to assert N = 1, freezing the same omission the
-            # memory form had.
-            self.assertTrue(result.after_cpu.flags.hf)
-            self.assertFalse(result.after_cpu.flags.nf)
 
     def test_execute_prefixed_byte_divide_immediate_updates_word_dest(self) -> None:
         # `C9 0A 18` is `div WA, 0x18` -- NOT `div BC, 0x18`, which this test used
@@ -2900,7 +2881,7 @@ class ExecuteNextTests(unittest.TestCase):
             result = build_execute_next(base_view, cpu_state=base_view.machine.cpu)
             self.assertNotEqual(result.status, "executed")
 
-    def test_execute_prefixed_long_bit_test_sets_zero_when_bit_clear(self) -> None:
+    def test_execute_prefixed_long_bit_test_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             rom_path = Path(tmpdir) / "demo.ngc"
             self._write_demo_rom(rom_path, 0x002085DD, b"\xE8\x33\x01")
@@ -2913,18 +2894,10 @@ class ExecuteNextTests(unittest.TestCase):
 
             result = build_execute_next(base_view, cpu_state=seeded_cpu)
 
-            self.assertEqual(result.status, "executed")
+            # CPU-627 (conformite/, 2026-12-15) : BIT/RES/SET/CHG/TSET #4,r n'ont PAS
+            # de forme mot long (colonne barrée, Toshiba). Ce test figeait leur exécution.
+            self.assertEqual(result.status, "silicon-undefined")
             self.assertEqual(result.decode.assembly, "bit 1, XWA")
-            self.assertEqual(result.written_registers, ("PC",))
-            assert result.after_cpu is not None
-            self.assertEqual(result.after_cpu.regs.xwa, 0x00000001)
-            self.assertEqual(result.after_cpu.pc, 0x002085E0)
-            self.assertTrue(result.after_cpu.flags.zf)
-            self.assertTrue(result.after_cpu.flags.hf)
-            self.assertFalse(result.after_cpu.flags.nf)
-            self.assertFalse(result.after_cpu.flags.sf)
-            self.assertFalse(result.after_cpu.flags.vf)
-            self.assertTrue(result.after_cpu.flags.cf)
 
     def test_execute_prefixed_long_divide_immediate_updates_long_dest(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -6985,13 +6958,13 @@ class ExecuteNextTests(unittest.TestCase):
                 register_bank=0,
                 register_banks=banks,
             )
-            seeded_memory = {
-                0x00006BFA: 0x99,
-                0x00006BFB: 0x00,
-                0x00006BFC: 0x20,
+            seeded_memory = {                 # SR at (XSP), PC at (XSP+2): INT-601
+                0x00006BFA: 0x00,
+                0x00006BFB: 0x8B,
+                0x00006BFC: 0x99,
                 0x00006BFD: 0x00,
-                0x00006BFE: 0x00,
-                0x00006BFF: 0x8B,
+                0x00006BFE: 0x20,
+                0x00006BFF: 0x00,
             }
 
             result = build_execute_next(

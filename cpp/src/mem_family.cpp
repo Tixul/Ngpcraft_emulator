@@ -48,30 +48,34 @@ static inline uint8_t  size_bytes(uint8_t sz) { return sz == 0 ? 1 : sz == 1 ? 2
 
 /* ADD/ADC. Datasheet: S Z H V N=0 C all written -- except in LONG size, where H
  * is left alone (there is no 32-bit half-carry). */
-/* l and r are taken as 64-bit ON PURPOSE. ADC passes `right + carry`, which in
- * LONG size can be 0xFFFFFFFF + 1 -- that wraps to 0 in 32-bit arithmetic and
- * silently loses the carry. The reference computes it in arbitrary precision;
- * 64 bits is enough to reproduce it exactly. */
-uint8_t alu_add_flags(uint8_t sz, uint64_t l, uint64_t r, uint32_t res) {
+/* ADC/SBC take the carry IN as its own argument `cin`, never folded into `r`.
+ * ⛔ Folding it (`r + CY`) was the bug of CPU-512/514 (conformite/, 2026-12-15):
+ * H and V are properties of the THREE-term sum, and `l ^ (r+CY) ^ res` no longer
+ * isolates the carry into bit 4 -- 00+0F+CY gave H=0, 00+7F+CY gave V=0,
+ * 80+7F+CY gave V=1, all three wrong (Toshiba: H = carry out of bit 3, V = signed
+ * overflow of the whole operation). With `res` = l + r + cin, `l ^ r ^ res` IS
+ * the carry vector, and the sign test on (l, r, res) IS the overflow.
+ * l and r stay 64-bit so the C test cannot wrap in LONG size (0xFFFFFFFF + 1). */
+uint8_t alu_add_flags(uint8_t sz, uint64_t l, uint64_t r, uint32_t res, uint32_t cin = 0) {
     const uint32_t mask = size_mask(sz), sb = sign_bit(sz);
     uint8_t out = 0;
     if (res & sb) out |= F_S;
     if ((res & mask) == 0) out |= F_Z;
     if ((~(l ^ r)) & (l ^ uint64_t(res)) & uint64_t(sb)) out |= F_V;
     if ((l ^ r ^ uint64_t(res)) & 0x10u) out |= F_H;
-    if ((l + r) > uint64_t(mask)) out |= F_C;
+    if ((l + r + cin) > uint64_t(mask)) out |= F_C;
     return out;                                  // N = 0
 }
 
-/* SUB/SBC/CP. N = 1. */
-uint8_t alu_sub_flags(uint8_t sz, uint64_t l, uint64_t r, uint32_t res) {
+/* SUB/SBC/CP. N = 1. Same rule: the borrow IN is `cin`, kept apart. */
+uint8_t alu_sub_flags(uint8_t sz, uint64_t l, uint64_t r, uint32_t res, uint32_t cin = 0) {
     const uint32_t mask = size_mask(sz), sb = sign_bit(sz);
     uint8_t out = F_N;
     if (res & sb) out |= F_S;
     if ((res & mask) == 0) out |= F_Z;
     if ((l ^ r) & (l ^ uint64_t(res)) & uint64_t(sb)) out |= F_V;
     if ((l ^ r ^ uint64_t(res)) & 0x10u) out |= F_H;
-    if (l < r) out |= F_C;   // borrow, on RAW operands
+    if (l < r + cin) out |= F_C;   // borrow, on RAW operands
     return out;
 }
 
@@ -262,8 +266,9 @@ static uint32_t load_sized(const Machine& m, uint32_t a, uint8_t sz) {
     m.charge_data_access(a);
     /* Lecture VRAM en affichage actif : le K2GE freine aussi les LECTURES (console :
      * +3,95 cy sur une lecture RAM, avec gigue). Voir `k2ge_access_as_ram`. */
-    if (m.vram_read_wait && a >= 0x009000u && a <= 0x00BFFFu && !m.in_vblank())
-        m.data_wait_cycles += m.vram_read_wait;
+    if (m.vram_read_wait && a >= 0x009000u && a <= 0x00BFFFu && !m.in_vblank()) {
+        if (m.bus_sim) m.bs_d += m.vram_read_wait; else m.data_wait_cycles += m.vram_read_wait;
+    }
     switch (sz) {
         case 0:  return m.read8(a);
         case 1:  return uint32_t(m.read8(a)) | (uint32_t(m.read8(a + 1)) << 8);
@@ -329,7 +334,8 @@ static bool exec_source(Machine& m, ngpc_record_t* rec, uint32_t pc,
      * The transfer pair is (XDE) <- (mem), except when the addressing register is
      * XIY (opcode low nibble == 5), where it becomes (XIX) <- (XIY). The compares
      * take A (byte) or WA (word) against the memory operand and write nothing.
-     * The whole loop runs INSIDE the instruction: no interrupt mid-block.
+     * LDIR/LDDR run in slices (Machine::block_slice, CPU-508): interrupts are taken
+     * between iterations, PC staying on the instruction. CPIR/CPDR still run whole.
      *
      * `ldir` is what stops 27 of the 66 commercial ROMs. */
     if (sub >= 0x10 && sub <= 0x17) {
@@ -368,6 +374,11 @@ static bool exec_source(Machine& m, ngpc_record_t* rec, uint32_t pc,
 
         unsigned iterations = 0;
         uint32_t cart_src_extra = 0;
+        /* CPU-508: slice the transfer loops. `resumed` = this is the same LDIR
+         * coming back after a pause (possibly after an interrupt handler). */
+        const bool sliced  = repeats && !is_compare && m.block_slice != 0;
+        const bool resumed = sliced && m.block_resume_pc == pc;
+        bool paused = false;
         do {
             const uint32_t src = c.regs[mm] & kAddrMask;
             const uint32_t v   = load_sized(m, src, sz);
@@ -426,7 +437,16 @@ static bool exec_source(Machine& m, ngpc_record_t* rec, uint32_t pc,
              * the whole block every time -- right answer for BC, wrong pointers,
              * wrong cycles, and a wrong "found it" position. */
             if (repeats && is_compare && (c.flags & F_Z)) break;
+            if (sliced && iterations >= m.block_slice && uint16_t(c.regs[NGPC_XBC]) != 0) {
+                paused = true;
+                break;
+            }
         } while (repeats && uint16_t(c.regs[NGPC_XBC]) != 0);
+        if (sliced) {
+            m.block_resume_pc     = paused ? pc : 0xFFFFFFFFu;
+            m.block_slice_paused  = paused;
+            m.block_slice_resumed = resumed;
+        }
 
         /* Toshiba, both groups: **V = 1 while BC != 0 after execution, 0 once it
          * reaches 0** -- it is the "more to copy" flag, not a constant.
@@ -453,7 +473,11 @@ static bool exec_source(Machine& m, ngpc_record_t* rec, uint32_t pc,
          * what left the reference open-loop HiColor copier running 21% fast and shearing its
          * title screen. `ldirw_cost` (0 = follow ldir_cost, so nothing moves until a caller
          * asks) carries the word answer; see Machine::ldirw_cost for the measurement. */
-        const uint16_t per = is_compare        ? 6
+        /* CPIR/CPDR: `6n + 1` STATES, so 12 CYCLES per iteration -- this held 6 (a
+         * state count read as cycles under the `cycles_already_measured` flag) until
+         * the console measured 11.5 per iteration (hw_test_conformite, 2026-12-15,
+         * CPU-510). The Python core already billed 6 states. */
+        const uint16_t per = is_compare        ? 12
                            : (sz && m.ldirw_cost) ? m.ldirw_cost
                                                  : m.ldir_cost;
         /* ⛔ DEJA EN CYCLES quand la boucle se REPETE -- voir Machine::cycles_already_measured.
@@ -479,7 +503,7 @@ static bool exec_source(Machine& m, ngpc_record_t* rec, uint32_t pc,
          * ⚖️ Et `e.extra` n'a pas le meme probleme : les operations bloc n'acceptent que
          * le mode `(R)` (garde `mm > 7` plus haut), que la table (10) chiffre a **+0**. */
         out_cycles = uint16_t(
-            (repeats ? per * iterations + 2 + cart_src_extra
+            (repeats ? per * iterations + (paused ? 0 : 2) + cart_src_extra
                      : (is_compare ? 6 : 8)) + e.extra);
         return true;
     }
@@ -520,8 +544,18 @@ static bool exec_source(Machine& m, ngpc_record_t* rec, uint32_t pc,
             /* Divide by zero and quotient overflow both set V and RUN ON. The
              * manual defines V for exactly those two cases (`- - - V - -`), which
              * means the program is meant to continue and branch on it -- stopping
-             * here made the core lie. Full note in reg_family.cpp. */
+             * here made the core lie. Full note in reg_family.cpp.
+             *
+             * ⛔ 2026-12-15 (CPU-605, conformite/). dst IS written, by the rule
+             * measured on silicon for the register form (CPU-102: remainder half :=
+             * the dividend's low half, quotient half := NOT its high half). This form
+             * left dst alone, so `div WA,(mem)` and `div WA,B` disagreed on one
+             * divider. Same datapath, the operand only comes from memory. */
             if (src == 0) {
+                const uint32_t lo = wide & hmask;
+                const uint32_t hi = (wide >> half) & hmask;
+                const uint32_t packed = (lo << half) | ((~hi) & hmask);
+                dst = (sz == 0) ? ((dst & 0xFFFF0000u) | packed) : packed;
                 c.flags = uint8_t(c.flags | F_V);
                 out_len = uint8_t(e.len + 1);
                 out_cycles = uint16_t((is_signed ? (sz == 0 ? 19 : 27) : (sz == 0 ? 16 : 24)) + e.extra);
@@ -532,9 +566,32 @@ static bool exec_source(Machine& m, ngpc_record_t* rec, uint32_t pc,
                 const int32_t n = (sz == 0) ? int32_t(int16_t(uint16_t(wide))) : int32_t(wide);
                 const int32_t d = (sz == 0) ? int32_t(int8_t(uint8_t(src)))
                                             : int32_t(int16_t(uint16_t(src)));
-                q = uint32_t(n / d); rem = uint32_t(n % d);
+                /* 64-bit ON PURPOSE (CPU-605, conformite/, 2026-12-15): in 32 bits
+                 * 80000000H / -1 is undefined behaviour in C++ and a hardware trap on
+                 * x86 -- `divs xwa,bc` with XWA=80000000H, BC=FFFFH killed the whole
+                 * emulator. Toshiba: quotient overflow, V = 1, the program runs on.
+                 * In 64 bits the quotient is +2^31, the signed test below flags it,
+                 * and the packed halves match the Python core (quotient 0000, rest 0). */
+                const int64_t q64 = int64_t(n) / int64_t(d);
+                q = uint32_t(q64); rem = uint32_t(int64_t(n) - q64 * int64_t(d));
+                const int64_t qlo = (sz == 0) ? -128 : -32768, qhi = (sz == 0) ? 127 : 32767;
+                if (q64 < qlo || q64 > qhi) {
+                    /* OVERFLOW: the silicon's datapath (console 2026-12-16, see
+                     * silicon_sdiv). Bit `half` set in q keeps the test below raising V. */
+                    const uint32_t p = silicon_sdiv(uint32_t(n), uint32_t(d), half);
+                    q = (p & hmask) | (hmask + 1u);
+                    rem = p >> half;
+                }
             } else {
                 q = wide / src; rem = wide % src;
+                if ((wide >> half) >= src) {
+                    /* OVERFLOW: the silicon's datapath, not the truncated quotient
+                     * (console 2026-12-16, see silicon_udiv). Bit `half` stays set
+                     * in q so the overflow test below still raises V. */
+                    const uint32_t p = silicon_udiv(wide, src, half);
+                    q = (p & hmask) | (hmask + 1u);
+                    rem = p >> half;
+                }
             }
             /* THE OVERFLOW TEST IS SIGNED FOR DIVS. Toshiba: V = 1 when "the
              * quotient exceeds the numerals which can be expressed in bits of
@@ -625,7 +682,8 @@ static bool exec_source(Machine& m, ngpc_record_t* rec, uint32_t pc,
         return true;
     }
 
-    /* RLD / RRD  A,(mem)   (sub 0x06 / 0x07).  BYTE ONLY, state 12.
+    /* RLD / RRD  A,(mem)   (sub 0x06 / 0x07).  BYTE ONLY, state 14 (catalogue 900/L1;
+     * 12 is the plain-900 figure -- TIMING-702, 2026-12-15).
      * A nibble rotate between A's low nibble and the memory byte; A's high nibble
      * is kept:
      *      RLD:  mem <- (mem << 4) | A.lo     A.lo <- mem.hi
@@ -656,7 +714,7 @@ static bool exec_source(Machine& m, ngpc_record_t* rec, uint32_t pc,
         if (alu_even_parity(new_a, 8)) f |= F_V;
         c.flags = uint8_t((c.flags & ~(F_S | F_Z | F_H | F_V | F_N)) | f);   // C kept
         out_len = uint8_t(e.len + 1);
-        out_cycles = uint16_t(12 + e.extra);
+        out_cycles = uint16_t(14 + e.extra);
         return true;
     }
 
@@ -718,9 +776,9 @@ static bool exec_source(Machine& m, ngpc_record_t* rec, uint32_t pc,
         bool write_back = true;
         switch (sub) {
             case 0x38: res = (mv + imm) & mask;                 c.flags = alu_add_flags(sz, mv, imm, res); break;
-            case 0x39: res = uint32_t((uint64_t(mv) + imm + carry) & mask); c.flags = alu_add_flags(sz, mv, uint64_t(imm) + carry, res); break;
+            case 0x39: res = uint32_t((uint64_t(mv) + imm + carry) & mask); c.flags = alu_add_flags(sz, mv, imm, res, carry); break;
             case 0x3A: res = (mv - imm) & mask;                 c.flags = alu_sub_flags(sz, mv, imm, res); break;
-            case 0x3B: res = uint32_t((uint64_t(mv) - imm - carry) & mask); c.flags = alu_sub_flags(sz, mv, uint64_t(imm) + carry, res); break;
+            case 0x3B: res = uint32_t((uint64_t(mv) - imm - carry) & mask); c.flags = alu_sub_flags(sz, mv, imm, res, carry); break;
             case 0x3C: res = (mv & imm) & mask;                 c.flags = alu_logic_flags(sz, res, true);  break;
             case 0x3D: res = (mv ^ imm) & mask;                 c.flags = alu_logic_flags(sz, res, false); break;
             case 0x3E: res = (mv | imm) & mask;                 c.flags = alu_logic_flags(sz, res, false); break;
@@ -784,9 +842,9 @@ static bool exec_source(Machine& m, ngpc_record_t* rec, uint32_t pc,
         bool write = true;
         switch (family) {
             case 0: res = (left + right) & mask;          c.flags = alu_add_flags(sz, left, right, res); break;
-            case 1: res = uint32_t((uint64_t(left) + right + carry) & mask); c.flags = alu_add_flags(sz, left, uint64_t(right) + carry, res); break;
+            case 1: res = uint32_t((uint64_t(left) + right + carry) & mask); c.flags = alu_add_flags(sz, left, right, res, carry); break;
             case 2: res = (left - right) & mask;          c.flags = alu_sub_flags(sz, left, right, res); break;
-            case 3: res = uint32_t((uint64_t(left) - right - carry) & mask); c.flags = alu_sub_flags(sz, left, uint64_t(right) + carry, res); break;
+            case 3: res = uint32_t((uint64_t(left) - right - carry) & mask); c.flags = alu_sub_flags(sz, left, right, res, carry); break;
             case 4: res = (left & right) & mask;          c.flags = alu_logic_flags(sz, res, true);  break;
             case 5: res = (left ^ right) & mask;          c.flags = alu_logic_flags(sz, res, false); break;
             case 6: res = (left | right) & mask;          c.flags = alu_logic_flags(sz, res, false); break;
@@ -808,7 +866,7 @@ static bool exec_source(Machine& m, ngpc_record_t* rec, uint32_t pc,
 }
 
 /* ============================ DESTINATION group (zz == 3) ================= */
-static bool exec_dest(Machine& m, ngpc_record_t* rec, uint32_t pc,
+static bool exec_dest(Machine& m, ngpc_record_t* rec, uint8_t op, uint32_t pc,
                       const Ea& e, uint8_t& out_len, uint16_t& out_cycles, uint32_t& new_pc,
                       bool& jumped) {
     ngpc_cpu_t& c = m.cpu;
@@ -882,7 +940,8 @@ static bool exec_dest(Machine& m, ngpc_record_t* rec, uint32_t pc,
         return true;
     }
 
-    /* POP (mem)  (sub 0x04 byte / 0x06 word).  State 6. */
+    /* POP (mem)  (sub 0x04 byte / 0x06 word).  State 7 (catalogue 900/L1 ; the 6 we had
+     * is the plain-900 appendix B figure -- CPU-504, TIMING-602, 2026-12-15). */
     if (sub == 0x04 || sub == 0x06) {
         const uint8_t zz = (sub == 0x04) ? 0 : 1;
         const uint8_t n = size_bytes(zz);
@@ -892,7 +951,7 @@ static bool exec_dest(Machine& m, ngpc_record_t* rec, uint32_t pc,
         commit_wb();
         store(m, rec, e.addr, v, n);
         out_len = uint8_t(e.len + 1);
-        out_cycles = uint16_t(6 + e.extra);
+        out_cycles = uint16_t(7 + e.extra);
         return true;
     }
 
@@ -937,12 +996,25 @@ static bool exec_dest(Machine& m, ngpc_record_t* rec, uint32_t pc,
      * Identical to the `#3` forms below except that the BIT NUMBER comes from A
      * instead of from the sub-opcode. Only STCF writes memory; the rest touch the
      * carry flag and nothing else -- no register is written, which is the whole
-     * point of the bug above. Base cycles from specs/TLCS900_MEMORY_FAMILY.md § 4. */
+     * point of the bug above.
+     *
+     * ⛔ 2026-12-15 (CPU-619, conformite/). The bit number is the LOW FOUR bits of
+     * A (Toshiba 900/H p103-107), not three: on this byte operand 8..15 makes STCF
+     * leave the byte alone and the other four undefined -- the register forms already
+     * did this. We took A & 7, so A = 0DH wrote bit 5. States: 6, and 7 for STCF
+     * (catalogue 900/L1 p164, the same as the #3,(mem) forms below); the 8 we had is
+     * the plain-900 table. */
     if (sub >= 0x28 && sub <= 0x2C) {
-        const unsigned bit = c.regs[NGPC_XWA] & 0x07;   // A = the low byte of WA
+        const unsigned bit = c.regs[NGPC_XWA] & 0x0F;   // A = the low byte of WA
         const uint8_t mv = uint8_t(load_sized(m, e.addr, 0));
         record_read(rec, e.addr, mv, 0);
         commit_wb();
+        if (bit >= 8) {
+            if (sub != 0x2C) { m.pending_status = NGPC_SILICON_UNDEFINED; return true; }
+            out_len = uint8_t(e.len + 1);                // STCF: the byte does not change
+            out_cycles = uint16_t(7 + e.extra);
+            return true;
+        }
 
         const bool b = (mv >> bit) & 1u;
         const bool cy = (c.flags & F_C) != 0;
@@ -956,7 +1028,7 @@ static bool exec_dest(Machine& m, ngpc_record_t* rec, uint32_t pc,
                        break;
         }
         out_len = uint8_t(e.len + 1);
-        out_cycles = uint16_t(8 + e.extra);
+        out_cycles = uint16_t((sub == 0x2C ? 7 : 6) + e.extra);
         return true;
     }
 
@@ -1015,7 +1087,7 @@ static bool exec_dest(Machine& m, ngpc_record_t* rec, uint32_t pc,
         commit_wb();
         base = taken ? 7 : 4;
         out_len = len; out_cycles = uint16_t(base + e.extra);
-        if (taken) { new_pc = e.addr; jumped = true; }
+        if (taken) { new_pc = e.addr; jumped = true; c.pc_hi = 0; }   // CPU-213 (ASSUMED)
         return true;
     }
 
@@ -1028,22 +1100,30 @@ static bool exec_dest(Machine& m, ngpc_record_t* rec, uint32_t pc,
         if (taken) {
             const uint32_t ret_addr = (pc + len) & kAddrMask;
             c.regs[NGPC_XSP] -= 4;
-            store(m, rec, c.regs[NGPC_XSP], ret_addr, 4);
+            store(m, rec, c.regs[NGPC_XSP], full_pc(c, ret_addr), 4);   // CPU-213
             new_pc = e.addr; jumped = true;
+            c.pc_hi = 0;                                    // absolute (ASSUMED)
         }
         return true;
     }
 
-    /* RET cc — pops PC and IGNORES the address entirely, but still consumed the
-     * addressing-mode operand bytes and still pays their cycle adder. */
+    /* RET cc — `B0 : F0+cc`, and ONLY with first byte B0H (CPU-303: catalogue 900/L1
+     * p167/p172, "1st byte code is B0H"). Every other destination first byte followed
+     * by F0-FF is UNDEFINED; this used to execute them all as a RET cc that skipped
+     * its addressing bytes (B3 F8, B8 00 F8, F3 EC F8). Refuse them like the other
+     * undefined codes -- what the silicon does there (INTUNDEF?) is still to measure
+     * (CPU-302). The Python core already refused them. */
     if (sub >= 0xF0) {
+        if (op != 0xB0) { m.pending_status = NGPC_SILICON_UNDEFINED; return true; }
         const bool taken = eval_cc(c, sub & 0x0F);
         commit_wb();
         base = taken ? 12 : 4;
         out_len = len; out_cycles = uint16_t(base + e.extra);
         if (taken) {
-            new_pc = load_sized(m, c.regs[NGPC_XSP], 2);
+            const uint32_t popped = load_sized(m, c.regs[NGPC_XSP], 2);
             c.regs[NGPC_XSP] += 4;
+            new_pc = popped & kAddrMask;
+            c.pc_hi = uint8_t(popped >> 24);                // CPU-213, as RET
             jumped = true;
         }
         return true;
@@ -1071,7 +1151,7 @@ bool exec_mem_family(Machine& m, ngpc_record_t* rec, uint8_t op, uint32_t pc,
     if (!e.ok) return false;
 
     jumped = false;
-    if (zz == 3) return exec_dest(m, rec, pc, e, out_len, out_cycles, new_pc, jumped);
+    if (zz == 3) return exec_dest(m, rec, op, pc, e, out_len, out_cycles, new_pc, jumped);
     return exec_source(m, rec, pc, zz, e, out_len, out_cycles);
 }
 

@@ -21,7 +21,9 @@ XWA, XBC, XDE, XHL = 0, 1, 2, 3
 CODE, BUF = 0x004000, 0x004100
 COM_TXRING, COM_RXRING = 0x006C80, 0x006CC0
 COM_TXCNT, COM_RXCNT = 0x006D00, 0x006D01
-COM_TXHEAD, COM_TXTAIL, COM_RXHEAD, COM_RXTAIL = 0x006D02, 0x006D03, 0x006D04, 0x006D05
+# Retail layout (2026-12-16): one READ index per ring, write position = read + count.
+# Games install their own RX handler written for it (Last Blade, 0x6D26).
+COM_TXRD, COM_RXRD, COM_TXBUSY, COM_RXSTOP, COM_ERR = 0x006D02, 0x006D03, 0x006D04, 0x006D05, 0x006D06
 V_INIT, V_CREATE, V_GET, V_SENDSTAT, V_RECVSTAT, V_BUFSEND, V_BUFGET = (
     0x10, 0x13, 0x14, 0x17, 0x18, 0x19, 0x1A)
 
@@ -100,7 +102,7 @@ class ComRings(unittest.TestCase):
         return b3[XWA] & 0xFF, (b3[XBC] >> 8) & 0xFF, b3[XWA] & 0xFFFF   # RA3, RB3, RWA3
 
     def test_cominit_empties_the_rings(self):
-        for addr in (COM_TXCNT, COM_RXCNT, COM_TXHEAD, COM_TXTAIL, COM_RXHEAD, COM_RXTAIL):
+        for addr in (COM_TXCNT, COM_RXCNT, COM_TXRD, COM_RXRD, COM_TXBUSY, COM_RXSTOP, COM_ERR):
             self.assertEqual(self.m.read(addr, 1)[0], 0, f"{addr:#06x} not cleared")
 
     def test_a_queued_byte_lands_in_the_ring(self):
@@ -108,7 +110,7 @@ class ComRings(unittest.TestCase):
         self.assertEqual(ra, 0x00, "COM_BUF_OK expected")
         self.assertEqual(self.m.read(COM_TXRING, 1)[0], 0xA5)
         self.assertEqual(self.m.read(COM_TXCNT, 1)[0], 1)
-        self.assertEqual(self.m.read(COM_TXHEAD, 1)[0], 1)
+        self.assertEqual(self.m.read(COM_TXRD, 1)[0], 0, "queuing must not move the read index")
 
     def test_the_ring_reports_full_rather_than_overwriting(self):
         """64 bytes is the whole ring. The 65th must be REFUSED, not wrapped over an
@@ -133,13 +135,12 @@ class ComRings(unittest.TestCase):
         self.assertEqual(self.m.read(COM_RXCNT, 1)[0], 0)
 
     def test_the_ring_wraps_at_64(self):
-        self.m.write(COM_RXHEAD, bytes([63]))
-        self.m.write(COM_RXTAIL, bytes([63]))
+        self.m.write(COM_RXRD, bytes([63]))
         self.m.write(COM_RXRING + 63, bytes([0x11]))
         self.m.write(COM_RXCNT, bytes([1]))
         ra, rb, _ = self._call(wa=(V_GET << 8))
         self.assertEqual((ra, rb), (0x00, 0x11))
-        self.assertEqual(self.m.read(COM_RXTAIL, 1)[0], 0, "the tail did not wrap to 0")
+        self.assertEqual(self.m.read(COM_RXRD, 1)[0], 0, "the read index did not wrap to 0")
 
     def test_a_block_send_queues_every_byte(self):
         payload = bytes(range(10, 30))
@@ -178,3 +179,23 @@ class ComRings(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RetailRingLayoutTests(unittest.TestCase):
+    """A game's own serial RX handler, written for the RETAIL ring variables, must
+    leave our transmitter alone. Last Blade installs exactly this one (0x6D26) after
+    COMINIT; with our old head/tail layout it moved our TX tail (0x6D03) and its VS
+    mode never found the other console. The write position is read index + count."""
+
+    def test_the_tx_ring_sends_from_0x6D02_and_queues_after_it(self):
+        t = ComRings("test_cominit_empties_the_rings")
+        t.setUp()
+        try:
+            t.m.write(COM_TXRD, bytes([10]))
+            ra, _, _ = t._call(wa=(V_CREATE << 8), bc=0x77 << 8)
+            self.assertEqual(ra, 0x00)
+            self.assertEqual(t.m.read(COM_TXRING + 10, 1)[0], 0x77,
+                             "a queued byte goes at read index + count")
+            self.assertEqual(t.m.read(COM_RXRD, 1)[0], 0, "0x6D03 is the RX read index")
+        finally:
+            t.tearDown() if hasattr(t, "tearDown") else None

@@ -1,3 +1,7 @@
+# ⛔ CŒUR PYTHON GELÉ (16/12/2026, accord de Tixul) : plus aucune correction ici.
+#   Les jeux tournent sur le cœur C++ (cpp/src) ; c'est lui qu'on corrige, contre les
+#   mesures console et la doc Toshiba. Ses tests sont exclus par défaut : voir
+#   tests/conftest.py (« python_gele », pytest --python-gele).
 """Minimal real execute-next helpers for NgpCraft Emulator."""
 
 from __future__ import annotations
@@ -178,7 +182,7 @@ CPL_NEG_CYCLES = 2
 DAA_CYCLES = 4
 PAA_CYCLES = 4
 MIRR_CYCLES = 3
-BS1_CYCLES = 2
+BS1_CYCLES = 3   # catalogue 900/L1 (TIMING-703, 2026-12-15)
 MULA_CYCLES = 19
 MINC_CYCLES = 5
 MDEC_CYCLES = 4
@@ -1552,6 +1556,23 @@ def _try_execute_b0_memory(
         else:
             bit_index = op_byte & 0x07
 
+        if bit_index >= 8 and op_byte == 0x2C:
+            # CPU-619 (2026-12-15) : sur un octet, STCF avec un numéro 8..15 ne change
+            # PAS l'opérande (Toshiba 900/H p104) ; les quatre autres restent indéfinies.
+            return _executed_result(
+                before_cpu=before_cpu,
+                decoded=decoded,
+                written_registers=("PC",),
+                memory_writes=(),
+                after_memory=before_memory,
+                new_pc=decoded.next_sequential_pc,
+                reg_updates=None,
+                note=(
+                    f"Executed {width_label} STCF A,(mem): bit index {bit_index} leaves the "
+                    "byte operand unchanged per the Toshiba note."
+                ),
+            )
+
         if bit_index >= 8:
             return _blocked_result(
                 before_cpu=before_cpu,
@@ -1980,13 +2001,13 @@ def _try_execute_b0_memory(
             flags_updates = _compute_add_flags("byte", left_value, right_value)
         elif operation == "adc":
             result = (left_value + right_value + carry) & 0xFF
-            flags_updates = _compute_add_flags("byte", left_value, right_value + carry)
+            flags_updates = _compute_add_flags("byte", left_value, right_value, carry=carry)
         elif operation == "sub":
             result = (left_value - right_value) & 0xFF
             flags_updates = _compute_subtract_flags("byte", left_value, right_value)
         elif operation == "sbc":
             result = (left_value - right_value - carry) & 0xFF
-            flags_updates = _compute_subtract_flags("byte", left_value, right_value + carry)
+            flags_updates = _compute_subtract_flags("byte", left_value, right_value, carry=carry)
         elif operation == "and":
             result = left_value & right_value
             flags_updates = _compute_logical_flags("byte", result, half_carry=True)
@@ -2148,13 +2169,13 @@ def _try_execute_b0_memory(
             flags_updates = _compute_add_flags("byte", mem_value, imm8)
         elif operation == "adc":
             result = (mem_value + imm8 + carry) & 0xFF
-            flags_updates = _compute_add_flags("byte", mem_value, imm8 + carry)
+            flags_updates = _compute_add_flags("byte", mem_value, imm8, carry=carry)
         elif operation == "sub":
             result = (mem_value - imm8) & 0xFF
             flags_updates = _compute_subtract_flags("byte", mem_value, imm8)
         elif operation == "sbc":
             result = (mem_value - imm8 - carry) & 0xFF
-            flags_updates = _compute_subtract_flags("byte", mem_value, imm8 + carry)
+            flags_updates = _compute_subtract_flags("byte", mem_value, imm8, carry=carry)
         elif operation == "and":
             result = mem_value & imm8
             flags_updates = _compute_logical_flags("byte", result, half_carry=True)
@@ -3364,10 +3385,10 @@ def _try_execute_abs16_word_memory(
         imm = int.from_bytes(raw[4:6], "little")
         if op_byte in (0x38, 0x39):
             result = (mem_value + imm + carry) & 0xFFFF
-            flags = _compute_add_flags("word", mem_value, imm + carry)
+            flags = _compute_add_flags("word", mem_value, imm, carry=carry)
         elif op_byte in (0x3A, 0x3B):
             result = (mem_value - imm - carry) & 0xFFFF
-            flags = _compute_subtract_flags("word", mem_value, imm + carry)
+            flags = _compute_subtract_flags("word", mem_value, imm, carry=carry)
         elif op_byte == 0x3C:
             result = mem_value & imm
             flags = _compute_logical_flags("word", result, half_carry=True)
@@ -4255,13 +4276,13 @@ def _try_execute_abs16_byte_memory(
             flags_updates = _compute_add_flags("byte", mem_value, imm8)
         elif operation == "adc":
             result = (mem_value + imm8 + carry) & 0xFF
-            flags_updates = _compute_add_flags("byte", mem_value, imm8 + carry)
+            flags_updates = _compute_add_flags("byte", mem_value, imm8, carry=carry)
         elif operation == "sub":
             result = (mem_value - imm8) & 0xFF
             flags_updates = _compute_subtract_flags("byte", mem_value, imm8)
         elif operation == "sbc":
             result = (mem_value - imm8 - carry) & 0xFF
-            flags_updates = _compute_subtract_flags("byte", mem_value, imm8 + carry)
+            flags_updates = _compute_subtract_flags("byte", mem_value, imm8, carry=carry)
         elif operation == "and":
             result = mem_value & imm8
             flags_updates = _compute_logical_flags("byte", result, half_carry=True)
@@ -4383,13 +4404,13 @@ def _try_execute_abs16_byte_memory(
             flags_updates = _compute_add_flags("byte", dst_val, src_val)
         elif operation == "adc":
             result = (dst_val + src_val + carry) & 0xFF
-            flags_updates = _compute_add_flags("byte", dst_val, src_val + carry)
+            flags_updates = _compute_add_flags("byte", dst_val, src_val, carry=carry)
         elif operation == "sub":
             result = (dst_val - src_val) & 0xFF
             flags_updates = _compute_subtract_flags("byte", dst_val, src_val)
         elif operation == "sbc":
             result = (dst_val - src_val - carry) & 0xFF
-            flags_updates = _compute_subtract_flags("byte", dst_val, src_val + carry)
+            flags_updates = _compute_subtract_flags("byte", dst_val, src_val, carry=carry)
         elif operation == "cp":
             result = (dst_val - src_val) & 0xFF
             flags_updates = _compute_subtract_flags("byte", dst_val, src_val)
@@ -4714,10 +4735,10 @@ def _try_execute_reg_indirect_load(
         carry = int(before_cpu.flags.cf) if needs_carry else 0
         if sub_op in (0x38, 0x39):  # ADD / ADC
             result = (mem_byte + imm8 + carry) & 0xFF
-            flags_updates = _compute_add_flags("byte", mem_byte, imm8 + carry)
+            flags_updates = _compute_add_flags("byte", mem_byte, imm8, carry=carry)
         elif sub_op in (0x3A, 0x3B, 0x3F):  # SUB / SBC / CP
             result = (mem_byte - imm8 - carry) & 0xFF
-            flags_updates = _compute_subtract_flags("byte", mem_byte, imm8 + carry)
+            flags_updates = _compute_subtract_flags("byte", mem_byte, imm8, carry=carry)
         elif sub_op == 0x3C:  # AND
             result = mem_byte & imm8
             flags_updates = _compute_logical_flags("byte", result, half_carry=True)
@@ -5053,10 +5074,10 @@ def _try_execute_reg_indirect_load(
             left, right = r8_value, mem_byte
         if is_adc:
             result = (left + right + carry) & 0xFF
-            flags_updates = _compute_add_flags("byte", left, right + carry)
+            flags_updates = _compute_add_flags("byte", left, right, carry=carry)
         else:
             result = (left - right - carry) & 0xFF
-            flags_updates = _compute_subtract_flags("byte", left, right + carry)
+            flags_updates = _compute_subtract_flags("byte", left, right, carry=carry)
         if store_to_memory:
             after_memory = dict(before_memory)
             after_memory[_mask_address(source_address)] = result
@@ -6095,13 +6116,13 @@ def _try_execute_reg_indirect_word(
             flags_updates = _compute_add_flags("word", mem_value, imm)
         elif operation == "adc":
             result = (mem_value + imm + carry) & 0xFFFF
-            flags_updates = _compute_add_flags("word", mem_value, imm + carry)
+            flags_updates = _compute_add_flags("word", mem_value, imm, carry=carry)
         elif operation == "sub":
             result = (mem_value - imm) & 0xFFFF
             flags_updates = _compute_subtract_flags("word", mem_value, imm)
         elif operation == "sbc":
             result = (mem_value - imm - carry) & 0xFFFF
-            flags_updates = _compute_subtract_flags("word", mem_value, imm + carry)
+            flags_updates = _compute_subtract_flags("word", mem_value, imm, carry=carry)
         elif operation == "and":
             result = mem_value & imm
             flags_updates = _compute_logical_flags("word", result, half_carry=True)
@@ -6264,13 +6285,13 @@ def _try_execute_reg_indirect_word(
             flags_updates = _compute_add_flags("word", left_value, right_value)
         elif operation == "adc":
             result = (left_value + right_value + carry) & 0xFFFF
-            flags_updates = _compute_add_flags("word", left_value, right_value + carry)
+            flags_updates = _compute_add_flags("word", left_value, right_value, carry=carry)
         elif operation == "sub":
             result = (left_value - right_value) & 0xFFFF
             flags_updates = _compute_subtract_flags("word", left_value, right_value)
         elif operation == "sbc":
             result = (left_value - right_value - carry) & 0xFFFF
-            flags_updates = _compute_subtract_flags("word", left_value, right_value + carry)
+            flags_updates = _compute_subtract_flags("word", left_value, right_value, carry=carry)
         elif operation == "and":
             result = left_value & right_value
             flags_updates = _compute_logical_flags("word", result, half_carry=True)
@@ -7781,10 +7802,10 @@ def _execute_secondary_indexed_alu(
     mask = (1 << (width * 8)) - 1
     if op_name in ("add", "adc"):
         result = (left + right + carry) & mask
-        flags_updates = _compute_add_flags(size_kind, left, right + carry)
+        flags_updates = _compute_add_flags(size_kind, left, right, carry=carry)
     elif op_name in ("sub", "sbc", "cp"):
         result = (left - right - carry) & mask
-        flags_updates = _compute_subtract_flags(size_kind, left, right + carry)
+        flags_updates = _compute_subtract_flags(size_kind, left, right, carry=carry)
     elif op_name == "and":
         result = left & right
         flags_updates = _compute_logical_flags(size_kind, result, half_carry=True)
@@ -8990,10 +9011,10 @@ def _try_execute_post_increment_byte(
         left, right = (mem_value, r8_value) if mem_is_dest else (r8_value, mem_value)
         if alu in ("add", "adc"):
             result = (left + right + carry) & 0xFF
-            flags = _compute_add_flags("byte", left, right + carry)
+            flags = _compute_add_flags("byte", left, right, carry=carry)
         elif alu in ("sub", "sbc", "cp"):
             result = (left - right - carry) & 0xFF
-            flags = _compute_subtract_flags("byte", left, right + carry)
+            flags = _compute_subtract_flags("byte", left, right, carry=carry)
         elif alu == "and":
             result = left & right
             flags = _compute_logical_flags("byte", result, half_carry=True)
@@ -9143,10 +9164,10 @@ def _try_execute_post_increment_byte(
         word_advanced = (base_address + 2) & 0xFFFFFFFF
         if op_byte in (0x38, 0x39):
             result = (mem_value + imm + carry) & 0xFFFF
-            flags = _compute_add_flags("word", mem_value, imm + carry)
+            flags = _compute_add_flags("word", mem_value, imm, carry=carry)
         elif op_byte in (0x3A, 0x3B, 0x3F):
             result = (mem_value - imm - carry) & 0xFFFF
-            flags = _compute_subtract_flags("word", mem_value, imm + carry)
+            flags = _compute_subtract_flags("word", mem_value, imm, carry=carry)
         elif op_byte == 0x3C:
             result = mem_value & imm
             flags = _compute_logical_flags("word", result, half_carry=True)
@@ -9746,13 +9767,13 @@ def _try_execute_indexed_word_misc(
             flags_updates = _compute_add_flags("word", mem_value, imm)
         elif operation == "adc":
             result = (mem_value + imm + carry) & 0xFFFF
-            flags_updates = _compute_add_flags("word", mem_value, imm + carry)
+            flags_updates = _compute_add_flags("word", mem_value, imm, carry=carry)
         elif operation == "sub":
             result = (mem_value - imm) & 0xFFFF
             flags_updates = _compute_subtract_flags("word", mem_value, imm)
         elif operation == "sbc":
             result = (mem_value - imm - carry) & 0xFFFF
-            flags_updates = _compute_subtract_flags("word", mem_value, imm + carry)
+            flags_updates = _compute_subtract_flags("word", mem_value, imm, carry=carry)
         elif operation == "and":
             result = mem_value & imm
             flags_updates = _compute_logical_flags("word", result, half_carry=True)
@@ -9931,13 +9952,13 @@ def _try_execute_indexed_long_misc(
             flags_updates = _compute_add_flags("long", mem_value, imm)
         elif operation == "adc":
             result = (mem_value + imm + carry) & 0xFFFFFFFF
-            flags_updates = _compute_add_flags("long", mem_value, imm + carry)
+            flags_updates = _compute_add_flags("long", mem_value, imm, carry=carry)
         elif operation == "sub":
             result = (mem_value - imm) & 0xFFFFFFFF
             flags_updates = _compute_subtract_flags("long", mem_value, imm)
         elif operation == "sbc":
             result = (mem_value - imm - carry) & 0xFFFFFFFF
-            flags_updates = _compute_subtract_flags("long", mem_value, imm + carry)
+            flags_updates = _compute_subtract_flags("long", mem_value, imm, carry=carry)
         elif operation == "and":
             result = mem_value & imm
             flags_updates = _compute_logical_flags("long", result, half_carry=True)
@@ -10092,10 +10113,10 @@ def _try_execute_indexed_byte_alu_immediate(
 
     if sub_op in (0x38, 0x39):  # add / adc
         result = (mem_value + imm8 + carry) & 0xFF
-        flags_updates = _compute_add_flags("byte", mem_value, imm8 + carry)
+        flags_updates = _compute_add_flags("byte", mem_value, imm8, carry=carry)
     elif sub_op in (0x3A, 0x3B, 0x3F):  # sub / sbc / cp
         result = (mem_value - imm8 - carry) & 0xFF
-        flags_updates = _compute_subtract_flags("byte", mem_value, imm8 + carry)
+        flags_updates = _compute_subtract_flags("byte", mem_value, imm8, carry=carry)
     elif sub_op == 0x3C:  # and
         result = mem_value & imm8
         flags_updates = _compute_logical_flags("byte", result, half_carry=True)
@@ -10245,13 +10266,13 @@ def _try_execute_indexed_byte_alu(
         flags_updates = _compute_add_flags("byte", left_value, right_value)
     elif operation == "adc":
         result = (left_value + right_value + carry) & 0xFF
-        flags_updates = _compute_add_flags("byte", left_value, right_value + carry)
+        flags_updates = _compute_add_flags("byte", left_value, right_value, carry=carry)
     elif operation == "sub":
         result = (left_value - right_value) & 0xFF
         flags_updates = _compute_subtract_flags("byte", left_value, right_value)
     elif operation == "sbc":
         result = (left_value - right_value - carry) & 0xFF
-        flags_updates = _compute_subtract_flags("byte", left_value, right_value + carry)
+        flags_updates = _compute_subtract_flags("byte", left_value, right_value, carry=carry)
     elif operation == "and":
         result = left_value & right_value
         flags_updates = _compute_logical_flags("byte", result, half_carry=True)
@@ -10484,13 +10505,13 @@ def _try_execute_indexed_word_alu(
         flags_updates = _compute_add_flags("word", left_value, right_value)
     elif operation == "adc":
         result = (left_value + right_value + carry) & 0xFFFF
-        flags_updates = _compute_add_flags("word", left_value, right_value + carry)
+        flags_updates = _compute_add_flags("word", left_value, right_value, carry=carry)
     elif operation == "sub":
         result = (left_value - right_value) & 0xFFFF
         flags_updates = _compute_subtract_flags("word", left_value, right_value)
     elif operation == "sbc":
         result = (left_value - right_value - carry) & 0xFFFF
-        flags_updates = _compute_subtract_flags("word", left_value, right_value + carry)
+        flags_updates = _compute_subtract_flags("word", left_value, right_value, carry=carry)
     elif operation == "and":
         result = left_value & right_value
         flags_updates = _compute_logical_flags("word", result, half_carry=True)
@@ -10840,13 +10861,13 @@ def _try_execute_indexed_long_alu(
         flags_updates = _compute_add_flags("long", left_value, right_value)
     elif operation == "adc":
         result = (left_value + right_value + carry) & 0xFFFFFFFF
-        flags_updates = _compute_add_flags("long", left_value, right_value + carry)
+        flags_updates = _compute_add_flags("long", left_value, right_value, carry=carry)
     elif operation == "sub":
         result = (left_value - right_value) & 0xFFFFFFFF
         flags_updates = _compute_subtract_flags("long", left_value, right_value)
     elif operation == "sbc":
         result = (left_value - right_value - carry) & 0xFFFFFFFF
-        flags_updates = _compute_subtract_flags("long", left_value, right_value + carry)
+        flags_updates = _compute_subtract_flags("long", left_value, right_value, carry=carry)
     elif operation == "and":
         result = left_value & right_value
         flags_updates = _compute_logical_flags("long", result, half_carry=True)
@@ -11418,13 +11439,13 @@ def _try_execute_prefixed_alu_register(
         flags = _compute_add_flags(size_kind, dest_value, src_value)
     elif alu_op == "adc":
         result = (dest_value + src_value + carry) & mask
-        flags = _compute_add_flags(size_kind, dest_value, src_value + carry)
+        flags = _compute_add_flags(size_kind, dest_value, src_value, carry=carry)
     elif alu_op == "sub":
         result = (dest_value - src_value) & mask
         flags = _compute_subtract_flags(size_kind, dest_value, src_value)
     elif alu_op == "sbc":
         result = (dest_value - src_value - carry) & mask
-        flags = _compute_subtract_flags(size_kind, dest_value, src_value + carry)
+        flags = _compute_subtract_flags(size_kind, dest_value, src_value, carry=carry)
     elif alu_op == "and":
         result = dest_value & src_value
         flags = _compute_logical_flags(size_kind, result, half_carry=True)
@@ -11939,6 +11960,14 @@ def _try_execute_prefixed_cp_imm3(
         return None
 
     size_kind, register_index = info
+    if size_kind == "long":
+        # CPU-515 (2026-12-15) : CP r,#3 n'a PAS de forme mot long (Toshiba, colonne barrée).
+        return _blocked_result(
+            before_cpu=before_cpu,
+            decoded=decoded,
+            status="silicon-undefined",
+            note=f"{decoded.assembly} has no long-word form in the Toshiba TLCS-900/H table.",
+        )
     imm3 = raw[1] & 0x07
 
     reg_name, reg_value = _extract_register_value(before_cpu, size_kind, register_index)
@@ -11995,6 +12024,15 @@ def _try_execute_prefixed_bit_test(
         return None
 
     size_kind, register_index = info
+    if size_kind == "long":
+        # CPU-627 (2026-12-15) : BIT/RES/SET/CHG/TSET #4,r n'ont PAS de forme mot long
+        # (colonne barrée, Toshiba 900/H ; catalogue 900/L1 p164 « BW- »).
+        return _blocked_result(
+            before_cpu=before_cpu,
+            decoded=decoded,
+            status="silicon-undefined",
+            note=f"{decoded.assembly} has no long-word form in the Toshiba TLCS-900/H table.",
+        )
     bit_index = raw[2] & 0x0F
     bits = {"byte": 8, "word": 16, "long": 32}[size_kind]
 
@@ -12059,6 +12097,15 @@ def _try_execute_prefixed_bit_mutation(
         return None
 
     size_kind, register_index = info
+    if size_kind == "long":
+        # CPU-627 (2026-12-15) : BIT/RES/SET/CHG/TSET #4,r n'ont PAS de forme mot long
+        # (colonne barrée, Toshiba 900/H ; catalogue 900/L1 p164 « BW- »).
+        return _blocked_result(
+            before_cpu=before_cpu,
+            decoded=decoded,
+            status="silicon-undefined",
+            note=f"{decoded.assembly} has no long-word form in the Toshiba TLCS-900/H table.",
+        )
     bit_index = raw[2] & 0x0F
     bits = {"byte": 8, "word": 16, "long": 32}[size_kind]
     reg_name, reg_value = _extract_register_value(before_cpu, size_kind, register_index)
@@ -12208,7 +12255,7 @@ def _try_execute_prefixed_alu_immediate(
         write_back = True
     elif op == 0xC9:  # ADC
         result = (reg_value + imm + carry) & mask
-        flags = _compute_add_flags(size_kind, reg_value, imm + carry)
+        flags = _compute_add_flags(size_kind, reg_value, imm, carry=carry)
         write_back = True
     elif op == 0xCA:  # SUB
         result = (reg_value - imm) & mask
@@ -12216,7 +12263,7 @@ def _try_execute_prefixed_alu_immediate(
         write_back = True
     elif op == 0xCB:  # SBC
         result = (reg_value - imm - carry) & mask
-        flags = _compute_subtract_flags(size_kind, reg_value, imm + carry)
+        flags = _compute_subtract_flags(size_kind, reg_value, imm, carry=carry)
         write_back = True
     elif op == 0xCC:  # AND
         result = (reg_value & imm) & mask
@@ -13836,10 +13883,10 @@ def _try_execute_e7_extended_register(
             )
         if alu in ("add", "adc"):
             new_value = (other_value + ext_value + carry) & 0xFFFFFFFF
-            flags = _compute_add_flags("long", other_value, ext_value + carry)
+            flags = _compute_add_flags("long", other_value, ext_value, carry=carry)
         elif alu in ("sub", "sbc"):
             new_value = (other_value - ext_value - carry) & 0xFFFFFFFF
-            flags = _compute_subtract_flags("long", other_value, ext_value + carry)
+            flags = _compute_subtract_flags("long", other_value, ext_value, carry=carry)
         elif alu == "and":
             new_value = other_value & ext_value
             flags = _compute_logical_flags("long", new_value, half_carry=True)
@@ -13886,17 +13933,11 @@ def _try_execute_e7_extended_register(
             note=f"Executed {decoded.assembly}: {reg_name} 0x{cur:08X} -> 0x{new_value:08X}.",
         )
 
-    # cp r, #3 — flags only.
+    # cp r, #3 — flags only. NO long form (CPU-515, 2026-12-15): E7 is the long escape.
     if 0xD8 <= op <= 0xDF:
-        cur = _e7_read_r32(before_cpu, target)
-        if cur is None:
-            return _blocked_unknown()
-        flags = _compute_subtract_flags("long", cur, op & 0x07)
-        return _executed_result(
-            before_cpu=before_cpu, decoded=decoded, written_registers=("PC",),
-            memory_writes=(), after_memory=before_memory, new_pc=new_pc,
-            reg_updates=None, flags_updates=flags,
-            note=f"Executed {decoded.assembly}: flags = {reg_name} - {op & 0x07}.",
+        return _blocked_result(
+            before_cpu=before_cpu, decoded=decoded, status="silicon-undefined",
+            note=f"{decoded.assembly} has no long-word form in the Toshiba TLCS-900/H table.",
         )
 
     # ld r, imm32 (0x03) and ALU r, imm32 (0xC8..0xCF).
@@ -13938,7 +13979,7 @@ def _try_execute_e7_extended_register(
                 )
             carry = int(before_cpu.flags.cf)
             new_value = (cur + imm + carry if alu == "adc" else cur - imm - carry) & 0xFFFFFFFF
-            flags = (_compute_add_flags if alu == "adc" else _compute_subtract_flags)("long", cur, imm + carry)
+            flags = (_compute_add_flags if alu == "adc" else _compute_subtract_flags)("long", cur, imm, carry=carry)
         reg_updates, extra = _e7_write_r32(before_cpu, target, new_value)
         return _executed_result(
             before_cpu=before_cpu, decoded=decoded, written_registers=(reg_name, "PC"),
@@ -14194,7 +14235,7 @@ def _try_execute_d7_extended_register(
                 )
             carry = int(before_cpu.flags.cf)
             new_value = (cur + imm + carry if alu == "adc" else cur - imm - carry) & 0xFFFF
-            flags = (_compute_add_flags if alu == "adc" else _compute_subtract_flags)("word", cur, imm + carry)
+            flags = (_compute_add_flags if alu == "adc" else _compute_subtract_flags)("word", cur, imm, carry=carry)
         reg_updates, d7_extra = _d7_write_word2(before_cpu, target, new_value)
         if reg_updates is None and d7_extra is None:
             return _blocked_unknown()
@@ -14361,13 +14402,13 @@ def _try_execute_d7_extended_register(
             flags = _compute_add_flags("word", dest_val, src_value)
         elif alu == "adc":
             result = (dest_val + src_value + carry) & 0xFFFF
-            flags = _compute_add_flags("word", dest_val, src_value + carry)
+            flags = _compute_add_flags("word", dest_val, src_value, carry=carry)
         elif alu == "sub":
             result = (dest_val - src_value) & 0xFFFF
             flags = _compute_subtract_flags("word", dest_val, src_value)
         elif alu == "sbc":
             result = (dest_val - src_value - carry) & 0xFFFF
-            flags = _compute_subtract_flags("word", dest_val, src_value + carry)
+            flags = _compute_subtract_flags("word", dest_val, src_value, carry=carry)
         elif alu == "and":
             result = dest_val & src_value
             flags = _compute_logical_flags("word", result, half_carry=True)
@@ -14649,13 +14690,13 @@ def _try_execute_c7_extended_register(
                 flags = _compute_add_flags("byte", r8_value, ext_value)
             elif hi == 0x90:  # ADC
                 result = (r8_value + ext_value + int(carry)) & 0xFF
-                flags = _compute_add_flags("byte", r8_value, ext_value + int(carry))
+                flags = _compute_add_flags("byte", r8_value, ext_value, carry=int(carry))
             elif hi == 0xA0:  # SUB
                 result = (r8_value - ext_value) & 0xFF
                 flags = _compute_subtract_flags("byte", r8_value, ext_value)
             elif hi == 0xB0:  # SBC
                 result = (r8_value - ext_value - int(carry)) & 0xFF
-                flags = _compute_subtract_flags("byte", r8_value, ext_value + int(carry))
+                flags = _compute_subtract_flags("byte", r8_value, ext_value, carry=int(carry))
             elif hi == 0xC0:  # AND
                 result = r8_value & ext_value
                 flags = _compute_logical_flags("byte", result, half_carry=True)
@@ -15052,13 +15093,13 @@ def _try_execute_c7_extended_register(
             flags = _compute_add_flags("byte", ext_value, imm)
         elif op == 0xC9:  # ADC
             result = (ext_value + imm + int(carry)) & 0xFF
-            flags = _compute_add_flags("byte", ext_value, imm + int(carry))
+            flags = _compute_add_flags("byte", ext_value, imm, carry=int(carry))
         elif op == 0xCA:  # SUB
             result = (ext_value - imm) & 0xFF
             flags = _compute_subtract_flags("byte", ext_value, imm)
         elif op == 0xCB:  # SBC
             result = (ext_value - imm - int(carry)) & 0xFF
-            flags = _compute_subtract_flags("byte", ext_value, imm + int(carry))
+            flags = _compute_subtract_flags("byte", ext_value, imm, carry=int(carry))
         elif op == 0xCC:  # AND
             result = ext_value & imm
             flags = _compute_logical_flags("byte", result, half_carry=True)
@@ -15300,10 +15341,10 @@ def _try_execute_swi(
         sr_value = encode_sr_from_state(before_cpu)
         xsp = before_cpu.regs.xsp
         if sr_value is not None and xsp is not None:
-            # SR goes down first, PC second -- so PC ends up on TOP, which is what
-            # RETI pops first. The other order restores the SR as a program counter.
-            sr_target = (xsp - 2) & 0xFFFFFFFF
-            pc_target = (xsp - 6) & 0xFFFFFFFF
+            # PC goes down first, SR second -- SR ends up on TOP at (XSP), the PC at
+            # (XSP+2): Toshiba, and the console (INT-601, 2026-12-15).
+            pc_target = (xsp - 4) & 0xFFFFFFFF
+            sr_target = (xsp - 6) & 0xFFFFFFFF
             writes = (
                 MemoryWrite(
                     address=_mask_address(sr_target),
@@ -15313,7 +15354,7 @@ def _try_execute_swi(
                 MemoryWrite(
                     address=_mask_address(pc_target),
                     data=new_pc.to_bytes(4, "little"),
-                    note="SWI pushed the return PC (4 bytes), on top of SR.",
+                    note="SWI pushed the return PC (4 bytes), above SR.",
                 ),
             )
             after_memory = dict(before_memory)
@@ -15327,7 +15368,11 @@ def _try_execute_swi(
                 memory_writes=writes,
                 after_memory=after_memory,
                 new_pc=_mask_address(target),
-                reg_updates={"xsp": _mask_address(pc_target)},
+                reg_updates={"xsp": _mask_address(sr_target)},   # INT-601: XSP on the SR
+                # INT-012: a real SWI trap counts in INTNEST like any interrupt (the
+                # handler's RETI takes it back). The HLE `swi 1` below runs no RETI,
+                # so it must not count.
+                extra_cpu_updates={"control_registers": _adjust_intnest(before_cpu, +1)},
                 cycles_consumed=SWI_CYCLES,
                 note=(
                     f"Executed SWI {n} as the hardware trap it is: pushed SR=0x{sr_value:04X} and "
@@ -16672,8 +16717,9 @@ def try_deliver_pending_vector_irq(
         )
 
     xsp = cpu.regs.xsp
-    sr_target = (xsp - 2) & 0xFFFFFFFF
-    pc_target = (xsp - 6) & 0xFFFFFFFF
+    # INT-601 (console 2026-12-15): PUSH PC then PUSH SR -> SR at (XSP), PC at (XSP+2).
+    pc_target = (xsp - 4) & 0xFFFFFFFF
+    sr_target = (xsp - 6) & 0xFFFFFFFF
     for addr, size in ((sr_target, 2), (pc_target, 4)):
         status, note = _check_writable_range(view, _mask_address(addr), size)
         if status is not None:
@@ -16701,7 +16747,7 @@ def try_deliver_pending_vector_irq(
     after_cpu = replace(
         cpu,
         pc=_mask_address(target),
-        regs=replace(cpu.regs, xsp=pc_target),
+        regs=replace(cpu.regs, xsp=sr_target),   # INT-601: XSP on the SR
         iff_level=new_iff,
         iff_enabled=(new_iff < 7),
         control_registers=_adjust_intnest(cpu, +1),
@@ -16746,10 +16792,11 @@ def try_deliver_pending_irq(
     `L > cpu.iff_level` (the iff field is the *maximum masked* level,
     so an IRQ above that level interrupts).
 
-    Stack frame layout (matches `_try_execute_reti` per Toshiba spec):
-      SR pushed first (2 bytes) — ends up at XSP+4..XSP+5
-      PC pushed second (4 bytes) — ends up on top at XSP..XSP+3
-    XSP decremented by 6 total. RETI pops PC then SR.
+    Stack frame layout (matches `_try_execute_reti`; Toshiba, and the console
+    2026-12-15, INT-601):
+      PC pushed first (4 bytes) — ends up at XSP+2..XSP+5
+      SR pushed second (2 bytes) — ends up on top at XSP..XSP+1
+    XSP decremented by 6 total. RETI reads SR at XSP, then the PC at XSP+2.
 
     After delivery: `iff_level` is raised to the delivered IRQ's
     level (so same-or-lower-priority IRQs are masked during the ISR),
@@ -16928,11 +16975,11 @@ def try_deliver_pending_irq(
 
     pc_bytes = (cpu.pc & 0xFFFFFFFF).to_bytes(4, "little")
     sr_bytes = sr_value.to_bytes(2, "little")
-    # Toshiba TLCS-900/H convention: PC ends on top of the stack so RETI
-    # pops PC first. We achieve that by pushing SR first (high address),
-    # then PC second (low address = top of stack after both pushes).
-    sr_target = (xsp - 2) & 0xFFFFFFFF
-    pc_target = (xsp - 6) & 0xFFFFFFFF
+    # Toshiba TLCS-900/H (INT-601, confirmed on the console 2026-12-15): PUSH PC
+    # then PUSH SR, so SR is on top of the stack at (XSP) and the PC at (XSP+2).
+    # INT-601 (console 2026-12-15): PUSH PC then PUSH SR -> SR at (XSP), PC at (XSP+2).
+    pc_target = (xsp - 4) & 0xFFFFFFFF
+    sr_target = (xsp - 6) & 0xFFFFFFFF
 
     sr_status, sr_note = _check_writable_range(view, _mask_address(sr_target), 2)
     if sr_status is not None:
@@ -17034,7 +17081,7 @@ def try_deliver_pending_irq(
                     f"so delivery falls back to the slot address itself"
                 )
 
-    new_xsp = pc_target
+    new_xsp = sr_target   # INT-601: SR at (XSP), PC at (XSP+2)
     # Post-acceptance mask, per the Toshiba TLCS-900/L1 CPU manual: "When an
     # interrupt is received, the mask register sets a value HIGHER BY 1 than the
     # interrupt level received. When an interrupt with level 7 is received, 111
@@ -17098,11 +17145,12 @@ def _try_execute_reti(
 ) -> ExecutionResult | None:
     """Execute RETI (0x07) — return from interrupt.
 
-    TLCS-900/H stack frame on IRQ entry (per Toshiba spec):
-      [XSP+0..3] = saved PC (32-bit, little-endian, on top of stack)
-      [XSP+4..5] = saved SR (16-bit, little-endian, below PC)
+    TLCS-900/H stack frame on IRQ entry (Toshiba, confirmed on the console
+    2026-12-15, INT-601):
+      [XSP+0..1] = saved SR (16-bit, little-endian, on top of stack)
+      [XSP+2..5] = saved PC (32-bit, little-endian, above SR)
 
-    RETI pops PC first (4 bytes), then SR (2 bytes). XSP advances
+    RETI reads SR at XSP and the PC at XSP+2. XSP advances
     by 6 total. The popped SR restores all six flags + iff_level +
     rfp atomically.
     """
@@ -17124,25 +17172,25 @@ def _try_execute_reti(
             ),
         )
 
-    pc_data = _read_runtime_bytes(view, before_memory, _mask_address(xsp), 4)
+    pc_data = _read_runtime_bytes(view, before_memory, _mask_address(xsp + 2), 4)
     if pc_data is None:
         return _blocked_result(
             before_cpu=before_cpu,
             decoded=decoded,
             status="stack-data-unavailable",
             note=(
-                "RETI needs 4 readable bytes at XSP for the saved PC, but the "
+                "RETI needs 4 readable bytes at XSP+2 for the saved PC, but the "
                 "current writable stack model and read bus do not provide them."
             ),
         )
-    sr_data = _read_runtime_bytes(view, before_memory, _mask_address(xsp + 4), 2)
+    sr_data = _read_runtime_bytes(view, before_memory, _mask_address(xsp), 2)
     if sr_data is None:
         return _blocked_result(
             before_cpu=before_cpu,
             decoded=decoded,
             status="stack-data-unavailable",
             note=(
-                "RETI needs 2 readable bytes at XSP+4 for the saved SR, but "
+                "RETI needs 2 readable bytes at XSP for the saved SR, but "
                 "the current writable stack model and read bus do not provide them."
             ),
         )
@@ -17184,7 +17232,7 @@ def _try_execute_reti(
         modeled_fields=modeled_fields,
         note=(
             f"{before_cpu.note} Executed RETI: PC=0x{new_pc:08X} popped from "
-            f"0x{xsp:08X}, SR=0x{sr_value:04X} popped from 0x{(xsp + 4) & 0xFFFFFFFF:08X}; "
+            f"0x{(xsp + 2) & 0xFFFFFFFF:08X}, SR=0x{sr_value:04X} popped from 0x{xsp:08X}; "
             f"XSP advanced to 0x{new_xsp:08X}. Outgoing bank {old_bank} was "
             f"flushed and bank {new_rfp} reloaded into the visible "
             "core-register window."
@@ -18661,7 +18709,7 @@ def _control_register_descriptor(control_code: int) -> tuple[str, str, int | Non
         return ("dmac", "word", (control_code - 0x20) // 4)
     if control_code in (0x22, 0x26, 0x2A, 0x2E):
         return ("dmam", "byte", (control_code - 0x22) // 4)
-    if control_code == 0x30:
+    if control_code == 0x3C:   # CPU-914: INTNEST is 3CH
         return ("intnest", "word", None)
     return None
 
@@ -19340,7 +19388,9 @@ def _resolved_cycles_from_decoded(
     # which is exactly what a whole-ROM trace of Fatal Fury reported.
     #
     # Strip the register code and resolve the equivalent non-escape form:
-    # C7 -> C8, D7 -> D8, E7 -> E8.
+    # C7 -> C8, D7 -> D8, E7 -> E8. (Toshiba lists "r : +1" state for an extension
+    # code -- TIMING-901 -- but adding it moved the native core away from the console,
+    # 2026-12-15: kept equal to the native core until the bus model settles it.)
     if first in (0xC7, 0xD7, 0xE7) and len(raw) >= 3:
         return _resolved_cycles_from_decoded(
             replace(decoded, raw_bytes=bytes([first + 1]) + raw[2:]),
@@ -19751,21 +19801,28 @@ def _compute_add_flags(
     size_kind: str,
     left_value: int,
     right_value: int,
+    carry: int = 0,
 ) -> dict[str, bool]:
     """Compute the modeled flag subset for an ADD-family result.
 
     Catalog: ADD/ADC — flags S Z H V N=0 C all modified.
+
+    ⛔ ADC passes its carry IN as `carry`, never folded into `right_value`
+    (CPU-512, conformite/, 2026-12-15). H and V are properties of the THREE-term
+    sum: with `right + CY` as one operand, 00+0F+CY gave H=0, 00+7F+CY gave V=0
+    and 80+7F+CY gave V=1 -- all wrong, and identically wrong in the C++ core,
+    which is why the differential gate never saw it.
     """
     bits = {"byte": 8, "word": 16, "long": 32}[size_kind]
     mask = (1 << bits) - 1
     sign_bit = 1 << (bits - 1)
-    result = (left_value + right_value) & mask
+    result = (left_value + right_value + carry) & mask
     return {
         "sf": bool(result & sign_bit),
         "zf": result == 0,
         "vf": bool(((~(left_value ^ right_value)) & (left_value ^ result) & sign_bit) != 0),
         "hf": bool(((left_value ^ right_value ^ result) & 0x10) != 0),
-        "cf": (left_value + right_value) > mask,
+        "cf": (left_value + right_value + carry) > mask,
         "nf": False,
     }
 
@@ -19803,17 +19860,18 @@ def _compute_subtract_flags(
     size_kind: str,
     left_value: int,
     right_value: int,
+    carry: int = 0,
 ) -> dict[str, bool]:
     bits = {"byte": 8, "word": 16, "long": 32}[size_kind]
     mask = (1 << bits) - 1
     sign_bit = 1 << (bits - 1)
-    result = (left_value - right_value) & mask
+    result = (left_value - right_value - carry) & mask  # SBC: borrow IN kept apart (CPU-514)
     return {
         "sf": bool(result & sign_bit),
         "zf": result == 0,
         "vf": bool(((left_value ^ right_value) & (left_value ^ result) & sign_bit) != 0),
         "hf": bool(((left_value ^ right_value ^ result) & 0x10) != 0),
-        "cf": left_value < right_value,
+        "cf": left_value < right_value + carry,
         "nf": True,
     }
 
@@ -20099,7 +20157,7 @@ def _try_execute_source_memory(
         return finish(reg_updates=updates, written=(name,), writes=writes, memory=after,
                       flags={"sf": bool(new_a & 0x80), "zf": new_a == 0, "hf": False,
                              "vf": _has_even_parity(new_a), "nf": False},
-                      cycles=12, note="Nibble rotate between A and memory.")
+                      cycles=14, note="Nibble rotate between A and memory.")  # 900/L1 : 14 (TIMING-702)
 
     # LD (#16),(mem) -- memory to memory, byte/word, 8 states.
     if sub == 0x19:
@@ -20146,10 +20204,10 @@ def _try_execute_source_memory(
             carry = int(cf)
         if op in ("add", "adc"):
             res = (left + right + carry) & mask
-            flags = dict(_compute_add_flags(size_kind, left, right + carry))
+            flags = dict(_compute_add_flags(size_kind, left, right, carry=carry))
         elif op in ("sub", "sbc", "cp"):
             res = (left - right - carry) & mask
-            flags = dict(_compute_subtract_flags(size_kind, left, right + carry))
+            flags = dict(_compute_subtract_flags(size_kind, left, right, carry=carry))
         else:
             res = {"and": left & right, "xor": left ^ right, "or": left | right}[op] & mask
             flags = dict(_compute_logical_flags(size_kind, res, half_carry=(op == "and")))

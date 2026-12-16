@@ -51,7 +51,8 @@ class DebugToolsOnRealCore(unittest.TestCase):
         and if the map were reading the wrong addresses it would not land on it."""
         values = hwregs.read_all(self.read)
         self.assertEqual(len(values), len(hwregs.all_registers()))
-        self.assertEqual(values[0x000071], 0xDC, "INTE45 as the BIOS leaves it")
+        # Levels only: bits 3 / 7 read the request flip-flops (INT-020).
+        self.assertEqual(values[0x000071] & 0x77, 0x54, "INTE45 as the BIOS leaves it")
         self.assertEqual(values[0x008118] & 0xC0, 0x80, "BGC enabled")
         self.assertTrue(values[0x000020] & 0x80, "the prescaler is running")
 
@@ -230,7 +231,15 @@ class DebugWindowOnRealCore(unittest.TestCase):
                 self.frame_hooks = []
                 self.access_probe = None
                 self.cheats = cheats.CheatSet()
-                self.watches = None
+                # ⛔ NOT None: the Watch tab defers `_rebuild_watch_table` to the next
+                # event-loop turn, which reads `play.watches.watches`. On None it raised
+                # INSIDE a Qt callback, and PyQt6 then ABORTS the process (0xC0000409, no
+                # traceback) -- at whatever test spun the loop next (test_gif_capture).
+                # The shell always has a WatchSet here. Hidden until 16/12/2026: the
+                # window is held by a reference cycle, and the (now frozen) tests that ran
+                # in between triggered a garbage collection that destroyed it -- and
+                # cancelled its pending callback -- before any loop turn. MEASURED.
+                self.watches = type("W", (), {"watches": []})()
                 self._rom_path = ROM_PATH
 
             def apply_debug(self): pass
@@ -257,6 +266,8 @@ class DebugWindowOnRealCore(unittest.TestCase):
                                       f"{name} failed: {win.last_refresh_error}")
         finally:
             win.close()
+            win.deleteLater()
+            self.app.processEvents()   # deferred callbacks fail HERE, not in a later test
 
     def test_the_panels_that_read_the_machine_actually_show_something(self) -> None:
         """Refreshing without raising is not the same as producing an answer -- a

@@ -1529,78 +1529,34 @@ class MicroRomGoldenCorpusTests(unittest.TestCase):
                 self.assertEqual(check_payload["status"], "match")
                 self.assertIsNone(check_payload["diff"]["first_divergence"])
 
-    def test_stack_micro_rom_corpus_covers_link_xiy_large_frame_quirk_stop(self) -> None:
+    def test_stack_micro_rom_corpus_runs_a_large_link_xiy_frame(self) -> None:
+        """Was a "silicon-broken" stop until 2026-12-15: console ROM hw_test_link_xiy gives
+        the Toshiba result for dd = -8/0/+4/+8 (quirks_db v14). Now both run: link, unlk."""
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
-            quirk_rom = tmp / "link_xiy_quirk.ngc"
+            rom = tmp / "link_xiy.ngc"
 
             # link XIY, 8 ; unlk XIY
-            self._write_demo_rom(quirk_rom, 0x00200040, b"\xED\x0C\x08\x00\xED\x0D")
+            self._write_demo_rom(rom, 0x00200040, b"\xED\x0C\x08\x00\xED\x0D")
 
+            args = ["--count", "2", "--seed-reg", "XIY=0x11223344", "--seed-xsp", "0x4100", "--json"]
             stdout = io.StringIO()
             with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "eventlog",
-                        "golden-save",
-                        str(quirk_rom),
-                        "stack-link-xiy-large-frame-silicon-broken",
-                        "--count",
-                        "2",
-                        "--seed-reg",
-                        "XIY=0x11223344",
-                        "--seed-xsp",
-                        "0x4100",
-                        "--json",
-                    ]
-                )
+                exit_code = main(["eventlog", "golden-save", str(rom), "stack-link-xiy-large-frame", *args])
             self.assertEqual(exit_code, 0)
             save_payload = json.loads(stdout.getvalue())
-            self.assertEqual(save_payload["name"], "stack-link-xiy-large-frame-silicon-broken")
-            self.assertEqual(save_payload["stop_reason"], "stopped-on-silicon-broken")
-            self.assertEqual(save_payload["executed_count"], 0)
-            self.assertEqual(save_payload["emitted_count"], 1)
-            self.assertEqual(save_payload["final_cpu_pc_hex"], "0x00200040")
+            self.assertNotEqual(save_payload["stop_reason"], "stopped-on-silicon-broken")
+            self.assertEqual(save_payload["executed_count"], 2)
 
-            golden = load_named_golden(quirk_rom, "stack-link-xiy-large-frame-silicon-broken")
-            events = golden.payload["events"]
+            events = load_named_golden(rom, "stack-link-xiy-large-frame").payload["events"]
             assert isinstance(events, list)
-            self.assertEqual(len(events), 1)
             self.assertEqual(events[0]["assembly"], "link XIY, 8")
-            self.assertEqual(events[0]["status"], "silicon-broken")
-            self.assertEqual(events[0]["written_registers"], [])
-            matched_quirk = events[0]["matched_quirk"]
-            assert isinstance(matched_quirk, dict)
-            self.assertEqual(matched_quirk["quirk_id"], "cpu.link_xiy_large_frame")
-            self.assertEqual(
-                matched_quirk["database_version"],
-                load_known_quirk_database().database_version,
-            )
-
-            summary = golden.payload["summary"]
-            assert isinstance(summary, dict)
-            self.assertEqual(summary["stop_reason"], "stopped-on-silicon-broken")
-            matched_quirk_on_stop = summary["matched_quirk_on_stop"]
-            assert isinstance(matched_quirk_on_stop, dict)
-            self.assertEqual(matched_quirk_on_stop["quirk_id"], "cpu.link_xiy_large_frame")
+            self.assertEqual(events[0]["status"], "executed")
+            self.assertIsNone(events[0].get("matched_quirk"))
 
             stdout = io.StringIO()
             with redirect_stdout(stdout):
-                exit_code = main(
-                    [
-                        "eventlog",
-                        "golden-check",
-                        str(quirk_rom),
-                        "stack-link-xiy-large-frame-silicon-broken",
-                        "--count",
-                        "2",
-                        "--seed-reg",
-                        "XIY=0x11223344",
-                        "--seed-xsp",
-                        "0x4100",
-                        "--json",
-                    ]
-                )
+                exit_code = main(["eventlog", "golden-check", str(rom), "stack-link-xiy-large-frame", *args])
             self.assertEqual(exit_code, 0)
             check_payload = json.loads(stdout.getvalue())
             self.assertEqual(check_payload["status"], "match")

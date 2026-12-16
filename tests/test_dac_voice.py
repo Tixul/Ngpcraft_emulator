@@ -126,6 +126,9 @@ class DacTests(unittest.TestCase):
         st.cregs[0x10] = DAC_LEFT                    # DMAD0 (fixed)
         st.cregs[0x20] = 0x0001                      # DMAC0: one transfer
         st.cregs[0x22] = 0x09                        # DMAM0: word, source++
+        # The hand-off leaves IFF = 7 (DI), and under DI a console serves NO micro-DMA
+        # (DMA-102, hw_test_conformite 15/12): a streaming homebrew runs after its EI.
+        st.iff_level = 6                            # level-6 mask: no CPU interrupt here
         self.m.set_cpu(st)
         self.m.bus_write(0x0024, 0x01)               # T01MOD: timer0 <- T1, 8-bit
         self.m.bus_write(0x0022, 0x02)               # TREG0

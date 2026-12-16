@@ -138,7 +138,7 @@ def _ported() -> list[str]:
     # They are exercised in test_native_core.py with a controlled BC.
     ops += ["8310", "8312", "8314", "8316", "9310", "9314", "8510"]
     for sub in (0x30, 0x31, 0x32, 0x33, 0x34):               # RES/SET/CHG/BIT/TSET #4, r
-        for fb in (0xC8, 0xD8, 0xE8):
+        for fb in (0xC8, 0xD8):     # no long form (CPU-627): test_conformite_cpu checks the refusal
             ops.append(f"{fb:02x}{sub:02x}03")
     # the destination-group BIT / CARRY-BIT ops (andcf stopped 10 ROMs)
     for k in (0x86, 0x8E, 0x96, 0x9E, 0xA6, 0xAE, 0xB6, 0xBE, 0xC6, 0xCE):

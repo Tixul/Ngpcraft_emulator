@@ -64,16 +64,22 @@ RASTER_REGS = 64
 def _test_rom() -> bytes:
     """64-byte header (entry at 0x1C) + the verified program at 0x200040.
 
-    0x200040  F1 D4 6F 02 62 00   ldw (0x6FD4), 0x0062   ; INTT0 user hook ->
-    0x200046  F1 D6 6F 02 20 00   ldw (0x6FD6), 0x0020   ; ... 0x00200062
-    0x20004C  F1 73 00 00 04      ld  (0x0073), 0x04     ; INTET01: INTT0 level 4
-    0x200051  F1 22 00 00 98      ld  (0x0022), 0x98     ; TREG0 = 152
-    0x200056  F1 24 00 00 00      ld  (0x0024), 0x00     ; T01MOD: T0 = TI0 pin
-    0x20005B  06 00               ei  0
-    0x20005D  68 FE               jr  $                  ; park
-    0x20005F  00 00 00            (pad)
-    0x200062  C1 35 80 61         inc 1, (0x8035)        ; the handler: S2SO.V++
-    0x200066  07                  reti
+    0x200040  08 6E 00            ldb (0x6E), 0x00       ; WDMOD: watchdog off,
+    0x200043  08 6F B1            ldb (0x6F), 0xB1       ; ... the Toshiba startup's way
+    0x200046  F1 D4 6F 02 68 00   ldw (0x6FD4), 0x0068   ; INTT0 user hook ->
+    0x20004C  F1 D6 6F 02 20 00   ldw (0x6FD6), 0x0020   ; ... 0x00200068
+    0x200052  F1 73 00 00 04      ld  (0x0073), 0x04     ; INTET01: INTT0 level 4
+    0x200057  F1 22 00 00 98      ld  (0x0022), 0x98     ; TREG0 = 152
+    0x20005C  F1 24 00 00 00      ld  (0x0024), 0x00     ; T01MOD: T0 = TI0 pin
+    0x200061  06 00               ei  0
+    0x200063  68 FE               jr  $                  ; park
+    0x200065  00 00 00            (pad)
+    0x200068  C1 35 80 61         inc 1, (0x8035)        ; the handler: S2SO.V++
+    0x20006C  07                  reti
+
+    The watchdog goes off first: the BIOS hands over with it ARMED at 2^22 clocks,
+    and since 15/12 a starved one BITES as on a console (INTWD, the BIOS powers
+    off) -- this program never refreshes it, so it died ~40 frames in.
 
     TRUN is deliberately NOT armed here: the harness arms it MID-FRAME, so the
     single per-frame match (TREG0 = 152 = one whole frame of pulses) lands mid
@@ -84,7 +90,9 @@ def _test_rom() -> bytes:
     header = bytearray(0x40)
     header[0x1C:0x20] = (0x200040).to_bytes(4, "little")
     code = bytes.fromhex(
-        "F1D46F026200"
+        "086E00"
+        "086FB1"
+        "F1D46F026800"
         "F1D66F022000"
         "F173000004"
         "F122000098"

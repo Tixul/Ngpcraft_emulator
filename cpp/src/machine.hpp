@@ -23,6 +23,101 @@
 namespace ngpc {
 
 constexpr uint32_t kAddrMask = 0x00FFFFFF;   /* 24-bit address space */
+/* CPU-213 (console 2026-12-15): the 900/H PC is 32 bits and KEEPS bits 24-31; only
+ * A0-A23 reach the bus. `cpu.pc` stays the 24-bit address, `cpu.pc_hi` the rest.
+ * full_pc() is what a CALL or an interrupt frame pushes; load_pc32() is what a
+ * 32-bit pop (RET/RETD/RETI/RET cc) or a vector fetch loads. */
+inline uint32_t full_pc(const ngpc_cpu_t& c, uint32_t pc24) {
+    return (pc24 & kAddrMask) | (uint32_t(c.pc_hi) << 24);
+}
+inline void load_pc32(ngpc_cpu_t& c, uint32_t v) {
+    c.pc = v & kAddrMask;
+    c.pc_hi = uint8_t(v >> 24);
+}
+
+/* ⚖️ UNSIGNED DIV WHOSE QUOTIENT OVERFLOWS: WHAT THE SILICON LEAVES (console 2026-12-16,
+ * ROM HW-test/hw_test_div_overflow, passes 7 and 13 identical). Toshiba only says V = 1,
+ * "result not guaranteed"; we used to hand back the true quotient truncated, which is what
+ * C's `(u16)(u32 / u16)` wants -- and it hid a toolchain fault on the bench.
+ *
+ * The datapath that reproduces all ten console lines AND the four divide-by-zero readings
+ * of hw_calibration (div WA,B: 0000->00FF, FFFF->FF00, 8001->017F, 1234->34ED):
+ *   1. if the high half >= the divisor, subtract the divisor from it ONCE;
+ *   2. n steps of NON-RESTORING division, partial remainder on n+1 bits (sign = bit n):
+ *      shift in the next dividend bit, subtract the divisor if the remainder was >= 0,
+ *      add it if it was < 0; quotient bit = remainder >= 0;
+ *   3. if the final remainder is negative, add the divisor back.
+ * Exact on every divide that does NOT overflow (all 16-bit dividends x 8-bit divisors
+ * checked, 300 000 random 32/16), and the high half < 2 x divisor case still gives the
+ * truncated quotient and the true remainder (console lines 3 and 4). Only a high half
+ * >= 2 x divisor (console 12345678/2 -> 7ADA:EDCF, div WA,C 1234/2 -> 52:F1) differs.
+ * Returns the packed result (remainder << n | quotient), n = 8 or 16. */
+inline uint32_t silicon_udiv(uint32_t wide, uint32_t d, unsigned n) {
+    const uint32_t m = (1u << n) - 1u;
+    const uint32_t M = (1u << (n + 1)) - 1u;          // the n+1-bit partial remainder
+    uint32_t hi = (wide >> n) & m;
+    if (hi >= d) hi = (hi - d) & m;
+    uint32_t R = hi, L = wide & m, q = 0;
+    for (unsigned i = 0; i < n; ++i) {
+        const uint32_t b = (L >> (n - 1)) & 1u;
+        L = (L << 1) & m;
+        const uint32_t sh = ((R << 1) | b) & M;
+        R = ((R >> n) & 1u) ? ((sh + d) & M) : ((sh - d) & M);
+        q = (q << 1) | (((R >> n) & 1u) ^ 1u);
+    }
+    if ((R >> n) & 1u) R = (R + d) & M;
+    return ((R & m) << n) | (q & m);
+}
+/* ⚖️ SIGNED DIVS WHOSE QUOTIENT OVERFLOWS: WHAT THE SILICON LEAVES (console 2026-12-16,
+ * ROM HW-test/hw_test_divs_overflow, passes 12 and 16 identical, plus the three DIVS lines
+ * of hw_test_div_overflow and 80000000H / FFFFH). Eleven console results, all reproduced:
+ *   12345678/0002 -> 9F3ADB9F   EDCBA988/0002 -> 60C62461   12345678/FFFE -> 9F3A2461
+ *   EDCBA988/FFFE -> 60C6DB9F   7FFFFFFF/0003 -> FFEA0007   80000000/FFFF -> 00030003
+ *   byte: 1234/02 -> 6CE4   EDCC/02 -> 941C   1234/FE -> 6C1C   7F00/05 -> BF0D
+ * Datapath: non-restoring signed division, partial remainder on n bits;
+ *   R0 = signed high half, minus D if it has D's sign, plus D otherwise;
+ *   n steps: test R's sign, shift in the next low bit, subtract D (quotient bit 1) when R had
+ *   D's sign, add it (bit 0) otherwise; quotient = 2P - (2^n - 1);
+ *   if R != 0 and R's sign differs from the dividend's: R -= D, q += 1 when R has D's sign,
+ *   R += D, q -= 1 otherwise;
+ *   then once more if |R| >= |D|: R -= D, q += 1 when dividend and divisor share a sign,
+ *   R += D, q -= 1 otherwise.
+ * Exact on every byte divide that does NOT overflow (all 16-bit dividends x 8-bit divisors)
+ * and on 300 000 random 32/16 ones, so it is only CALLED on overflow. The 7FFF/05 line
+ * (BF0D) is what retired the first candidate (C40C): the last step is what it lacked.
+ * Returns the packed result (remainder << n | quotient), n = 8 or 16. */
+inline uint32_t silicon_sdiv(uint32_t wide, uint32_t d_raw, unsigned n) {
+    const uint32_t m = (1u << n) - 1u;
+    auto sx = [n](int64_t v) -> int32_t {
+        v &= (int64_t(1) << n) - 1;
+        return int32_t(((v >> (n - 1)) & 1) ? v - (int64_t(1) << n) : v);
+    };
+    const int32_t D = sx(d_raw);
+    const bool dneg = D < 0;
+    const bool aneg = ((wide >> (2 * n - 1)) & 1u) != 0;
+    const int32_t hi = sx(int64_t(wide >> n));
+    int32_t R = sx(((hi < 0) == dneg) ? int64_t(hi) - D : int64_t(hi) + D);
+    const uint32_t L = wide & m;
+    uint32_t P = 0;
+    for (unsigned i = 0; i < n; ++i) {
+        const int64_t s = 2 * int64_t(R) + ((L >> (n - 1 - i)) & 1u);
+        if ((R < 0) == dneg) { R = sx(s - D); P = (P << 1) | 1u; }
+        else                 { R = sx(s + D); P = (P << 1); }
+    }
+    int64_t q = 2 * int64_t(P) - int64_t(m);
+    int64_t r = R;
+    if (r != 0 && (r < 0) != aneg) {
+        if ((r < 0) == dneg) { r -= D; q += 1; } else { r += D; q -= 1; }
+    }
+    int64_t rs = sx(r), qs = sx(q);
+    if ((rs < 0 ? -rs : rs) >= (D < 0 ? -int64_t(D) : int64_t(D))) {
+        if (aneg == dneg) { rs -= D; qs += 1; } else { rs += D; qs -= 1; }
+    }
+    return ((uint32_t(rs) & m) << n) | (uint32_t(qs) & m);
+}
+/* F = S Z 0 H 0 V N C: bits 5 and 3 read back 0 whatever was popped (CPU-211,
+ * console 2026-12-15: POP F of FFH, PUSH F -> D7H). */
+constexpr uint8_t kFlagsMask = 0xD7;
 constexpr size_t   kMemSize  = 0x01000000;   /* 16 MB flat           */
 
 /* Frame pacing. The scanline period is the manufacturer's ("internally 515 clock",
@@ -42,6 +137,12 @@ constexpr size_t   kMemSize  = 0x01000000;   /* 16 MB flat           */
  * ambiguous; the register is not. */
 constexpr uint32_t kCyclesPerScanline = 515;
 constexpr uint32_t kScanlinesPerFrame = 199;   // MEASURED: RAS.V reaches 198
+/* Longest step of the HALT idle (core.cpp), in cycles. A step never crosses a line
+ * boundary, so raster wake-ups (VBlank, HBlank->TI0) are served on the cycle; a
+ * wake-up raised INSIDE a line (an internal-clock timer, the Z80, the converter)
+ * waits at most this long. Was a whole line (515) until 2026-12-15 (TIMING-614).
+ * Not a silicon figure: a resolution, chosen against the cost of idling. */
+constexpr uint32_t kHaltIdleStep = 32;
 constexpr uint32_t kVisibleScanlines  = 152;
 
 /* --- the interrupt controller (specs/FRAME_TIMING.md) ----------------------
@@ -398,12 +499,16 @@ inline bool irq_priority_register(unsigned vector_index, IrqPriorityReg& out) {
         case 11: out = {0x0071, false}; return true;   // INT4  == VBlank
         case 12: out = {0x0071, true};  return true;   // INT5
         /* Serial channel 0 == the link cable. Both levels live in INTES0 (0x77):
-         * high nibble = the 0x18 vector, low nibble = the 0x19 vector (INT.H:
-         * ITX0M=0x70, IRX0M=0x07). COMINIT writes 0xEE (both level 6), so the
-         * nibble split is moot here, but kept faithful. (The HANDLERS these
-         * vectors run are cross-wired vs their names -- see the vector constants.) */
-        case kIrqVectorSerialReceive:  out = {0x0077, true};  return true;  // vector 0x18
-        case kIrqVectorSerialTransmit: out = {0x0077, false}; return true;  // vector 0x19
+         * LOW nibble = vector 0x18 (INTRX0), HIGH nibble = vector 0x19 (INTTX0)
+         * -- Toshiba TMP95C061 p30/p204 and its own examples p164-167 (INT-023,
+         * conformite/, 2026-12-15). INT.H agrees on the NIBBLES (ITX0M=0x70,
+         * IRX0M=0x07); what it gets wrong is the VECTOR NAMES (it calls 0x18
+         * "INTTX0"), and this table used to follow the name: 0x18 read the high
+         * nibble. The BIOS sides with Toshiba -- its 0x18 handler RECEIVES (see
+         * the vector constants). COMINIT writes 0xEE (both level 6), so no game
+         * using the BIOS link routines could tell; two different levels can. */
+        case kIrqVectorSerialReceive:  out = {0x0077, false}; return true;  // 0x18 INTRX0, low
+        case kIrqVectorSerialTransmit: out = {0x0077, true};  return true;  // 0x19 INTTX0, high
         /* Micro-DMA transfer-end levels. The NGPC keeps INTETC01/INTETC23 at 0x79/0x7A
          * (not the generic H1 core's 0xF0/0xF1): the BIOS's INTLVSET routine writes 0x79
          * here -- observed writing 0x09 (level 1) for Ogre Battle's channel-0 raster ISR. */
@@ -493,7 +598,10 @@ constexpr uint32_t kCartChipSize         = 0x200000;
  *
  * ⚡ REPORTED, NOT ENFORCED. Neither of these STOPS a real console at the
  * instruction that commits them: the stack overwrite corrupts, and the watchdog
- * raises INTWD (WDMOD bit1 picks reset or interrupt). An emulator that halts
+ * raises INTWD (WDMOD bit1 picks reset or interrupt). The core now DELIVERS that
+ * INTWD (vector 9, non-maskable): the BIOS's handler switches the console off,
+ * which is what a console did on 15/12 (ROM hw_test_conformite, test B). An
+ * emulator that halts
  * there is stricter than the silicon, and being stricter than the silicon is
  * how you end up debugging the emulator instead of the ROM. So the core COUNTS
  * them, keeps the first samples with their PC, and runs on -- the hygiene
@@ -501,7 +609,12 @@ constexpr uint32_t kCartChipSize         = 0x200000;
  * ("this build must be clean") arms ngpc_set_hw_guard and gets the batch
  * stopped with the matching status instead.
  *
- * ⚠️ THE TIMEOUT IS AN ASSUMPTION, NOT A MEASUREMENT. The 100 ms of the SDK is
+ * ⚖️ THE PERIOD IS NOW MEASURED, and the paragraph below is history. WDMOD<WDTP>
+ * (bits 6-5) picks 2^16 / 2^18 / 2^20 / 2^22 clocks (Toshiba 3.13); the BIOS
+ * leaves F0H = 2^22 = 4 194 304. A console left to starve went dark after 8 050
+ * lines = 4 146 000 clocks, 1.2 % from 2^22 (15/12, ROM hw_test_conformite).
+ *
+ * ⚠️ (HISTORY) THE TIMEOUT IS AN ASSUMPTION, NOT A MEASUREMENT. The 100 ms of the SDK is
  * the refresh rate asked of the PROGRAM, not the counter's period, and the
  * WDMOD prescaler bits (WDTP, bits 6-5) are not modelled: the retail BIOS ends
  * its boot with WDMOD=0xF0, so the console hands over with the watchdog ARMED
@@ -514,7 +627,6 @@ constexpr uint32_t kWatchdogModeIo        = 0x00006E;
 constexpr uint32_t kWatchdogIo            = 0x00006F;
 constexpr uint8_t  kWatchdogClearCode     = 0x4E;
 constexpr uint8_t  kWatchdogDisableCode   = 0xB1;
-constexpr uint32_t kWatchdogTimeoutCycles = 6144000;
 
 inline bool cart_pc(uint32_t pc) {
     return (pc >= 0x200000 && pc <= 0x3FFFFF)
@@ -589,6 +701,10 @@ uint8_t step(struct Machine& m, ngpc_record_t* rec);
 /* shared between execute.cpp and mem_family.cpp */
 bool eval_cc(const ngpc_cpu_t& c, unsigned cc);
 void store(struct Machine& m, ngpc_record_t* rec, uint32_t addr, uint32_t value, uint8_t size);
+/* The interrupt/SWI frame: PUSH PC (32 bits) then PUSH SR, so SR lands at (XSP) and
+ * the PC at (XSP+2) -- Toshiba, and the console (INT-601, 2026-12-15). One place,
+ * so interrupt entry, NMI and SWI cannot drift apart again. */
+void push_frame(struct Machine& m, ngpc_record_t* rec, uint32_t pc, uint16_t sr);
 
 /* The extended register-file codes (`0xE0|(xreg<<2)|byte` and the bank escapes).
  * Recovered with the official Toshiba assembler; see reg_family.cpp. The memory
@@ -651,6 +767,12 @@ struct Machine {
     static constexpr uint32_t kRasterRegBase  = 0x008000;
     static constexpr uint32_t kRasterRegCount = 0x40;    /* 0x8000..0x803F */
     uint8_t raster_log[kVisibleScanlines][kRasterRegCount] = {};
+    /* 0x8118 (BGC) is OUTSIDE that block but carries the same caution: "The value set in
+     * this register is reflected from the next line on screen" (K2GE Tech Ref p21,
+     * K2GE-208). It was read live, so a write during line N already coloured line N.
+     * Latched with the block, so a restore at scanline 0 re-latches it the same way. */
+    static constexpr uint32_t kBgcRegisterAddr = 0x008118;
+    uint8_t bgc_log[kVisibleScanlines] = {};
 
     /* ⚡ THE PICTURE, drawn ONE LINE AT A TIME as the beam passes -- which is what the
      * silicon does, and the only way a game that streams VRAM mid-frame comes out right.
@@ -676,7 +798,10 @@ struct Machine {
     void render_scanline(uint32_t line);
     void snapshot_raster_line(uint32_t line) {
         if (line < kVisibleScanlines)
+        {
             std::memcpy(raster_log[line], &mem[kRasterRegBase], kRasterRegCount);
+            bgc_log[line] = mem[kBgcRegisterAddr];
+        }
     }
 
     /* pending interrupts, keyed by the chip's own hardware vector index */
@@ -691,6 +816,9 @@ struct Machine {
      * The setup itself SPINS (never halts), so no press fires during it. Capped so a
      * handler that keeps bouncing back to idle cannot loop forever. */
     uint8_t power_nmi_count = 0;
+    /* Vint already raised this frame (INT-451): the window can move its line, and a
+     * second edge in one frame must not raise a second interrupt. Cleared at line 0. */
+    uint8_t vint_done = 0;
 
     /* Set while a hand-off reset is booting the BIOS to read character RAM back out
      * of it (see kCharRamBase). The warm-up resets the machine, so without this the
@@ -723,13 +851,22 @@ struct Machine {
         watchdog_cycles = 0;
     }
     void watchdog_clear() { watchdog_cycles = 0; }
+    /* WDMOD<WDTP>, bits 6-5: 2^16, 2^18, 2^20 or 2^22 clocks (Toshiba 3.13). */
+    uint32_t watchdog_period() const {
+        return uint32_t(1) << (16u + 2u * ((mem[0x00006E] >> 5) & 0x3u));
+    }
     /* True on the tick that crosses the timeout. */
     bool watchdog_tick(uint32_t cycles) {
-        if (!watchdog_enabled) return false;
-        watchdog_cycles += cycles;
-        if (watchdog_cycles < kWatchdogTimeoutCycles) return false;
-        watchdog_cycles -= kWatchdogTimeoutCycles;
-        return true;
+        /* PWR-409: a FREE-RUNNING binary counter (22 stages) that keeps counting
+         * while the watchdog is off; WDTP picks the stage whose overflow is the
+         * time-out. So a time-out is the counter CROSSING a multiple of the period
+         * -- not "counter >= period": the BIOS shortens the period (WDMOD = 14H,
+         * 2^16) one instruction before it writes B1H, with the counter already
+         * past 2^16, and must not be bitten for it. Only 4EH clears the counter. */
+        const uint32_t period = watchdog_period();
+        const bool crossed = (watchdog_cycles & (period - 1u)) + cycles >= period;
+        watchdog_cycles = (watchdog_cycles + cycles) & ((1u << 22) - 1u);
+        return crossed && watchdog_enabled;
     }
 
     /* --- THE TWO HARDWARE-SAFETY FINDINGS ------------------------------------
@@ -1633,6 +1770,17 @@ struct Machine {
      * `test_hicolor_copier_phase` qui l'a exigee : arme sans elle, le copieur derive
      * de sa tranche de 4120 cycles et corrompt une ligne par bande. */
     mutable bool in_block_copy = false;
+    /* CPU-508 / CPU-407 (900/H manual p58): LDIR/LDDR sample interrupt requests at
+     * each iteration. The loop runs in SLICES of `block_slice` iterations (0 = the
+     * whole block at once, the pre-2026-12-16 behaviour); between two slices the run
+     * loop advances time and may deliver an interrupt or a micro-DMA transfer, with
+     * PC still on the LDIR. A RESUMED slice is not a new instruction: it pays no
+     * fetch and no "+1 state" (that is paid once, by the last slice), only
+     * `ldir_cost` per iteration -- so an uninterrupted copy costs exactly what it did. */
+    uint16_t block_slice = 1;
+    uint32_t block_resume_pc = 0xFFFFFFFFu;   /* the LDIR that paused, or none        */
+    bool     block_slice_paused  = false;     /* this execution stopped mid-block     */
+    bool     block_slice_resumed = false;     /* this execution continued a pause     */
     /* ESSAI : un transfert bloc paie l'etranglement VRAM comme n'importe quelle
      * ecriture. Hypothese : `ldirw_cost = 18` etait la SOMME de l'instruction (14, ce
      * que la doc ET la v20 disent) et du throttle, mal attribuee a l'instruction --
@@ -1893,7 +2041,9 @@ struct Machine {
 
     Machine() : mem(kMemSize, 0) {}
 
-    void reset_memory();
+    /* toshiba_reset: the I/O page at the chip's RESET values (cold BIOS boot) instead
+     * of the state the BIOS hands the cartridge (memory.cpp, kIoPageToshibaReset). */
+    void reset_memory(bool toshiba_reset = false);
 
     /* Do what the BIOS's power-on code does to the user vector table, since the
      * hand-off skips it. See kUserVectorTableBase above for the disassembly and
@@ -1901,11 +2051,214 @@ struct Machine {
      * or 0 when the BIOS holds no fill routine (table left zeroed -- honest). */
     uint32_t seed_user_vector_table();
 
+    /* ===================== LE BUS, SIMULE A L'EVENEMENT (modele silicium) =====================
+     * ⚡ UN SEUL BUS pour la prelecture ET les donnees : c'est ce que mesurent les ROM
+     * hw_test_conformite et a_bus_calib (15/12, 30/30 lignes au cycle pres, voir
+     * conformite/chantiers/BUS.md). L'ancien modele « a credit » (biu_debt) facturait
+     * 4 cycles PAR ACCES ; le silicium facture PAR CYCLE DE BUS, et c'est la largeur de
+     * la region qui decide combien il en faut :
+     *   - RAM, K2GE et BIOS : 16 bits sans attente. Un mot ALIGNE = 1 cycle (4 cy), un
+     *     mot impair = 2, un long = 2, un long impair = 3 (BUS-007 : les octets d'un
+     *     meme mot de 16 bits partagent un cycle, un changement de sens en ouvre un).
+     *   - Cartouche et registres internes (SFR) : 8 bits, 4 cycles PAR OCTET.
+     * Le `e` du catalogue (etats x 2) est le PLANCHER de l'unite d'execution ; les
+     * cycles de donnees se logent dans cette fenetre, la prelecture dans ce qui reste.
+     *
+     * La file : 3 octets en cartouche (bus 8 bits, octet par octet, l'alignement n'y
+     * change rien -- ROM v12), 6 en RAM/BIOS (3 mots). Mesure : la chaine MUL/DIV de v14
+     * et les lignes 12/13 (instruction de 4 octets impaire en RAM) de a_bus_calib.
+     *
+     * Branchement pris : le bus poursuit la prelecture SEQUENTIELLE pendant 4 cycles,
+     * puis se redirige vers la cible en abandonnant la prelecture en vol (flush_gate v13).
+     * Une interruption remplit la file au vecteur pendant 12 cycles (ROM v18 : cout
+     * fixe 111) et `reti` rend au flot interrompu la file qu'il avait (v19).
+     *
+     * ⛔ L'ETAT DE LA FILE EST DANS LE BLOB DE SAUVEGARDE (champ biu_debt, inutilise par
+     * ce modele) : sans lui un rejeu diverge de ce qu'il rejoue. */
+    bool     bus_sim = false;
+    static constexpr int32_t kBusCapCart = 3;   /* octets de file, code en cartouche */
+    static constexpr int32_t kBusCap16   = 6;   /* octets de file, code en RAM / BIOS */
+    static constexpr int32_t kBusRedirect = 4;  /* cycles de prelecture sequentielle avant redirection */
+    static constexpr int32_t kBusIrqPrefill = 12; /* cycles de prelecture au vecteur pendant l'acceptation */
+    int32_t  bs_q = 0, bs_inf_left = 0, bs_inf_bytes = 0;   /* file ; prelecture en vol (cycles restants, octets) */
+    uint32_t bs_fa = 0;                  /* prochaine adresse prelue : la file contient [pc, bs_fa) */
+    int32_t  bs_save[8][3] = {{0}};      /* etat de file sauve a l'entree d'interruption */
+    uint32_t bs_fa_save[8] = {0};
+    /* ⚡ C7/D7/E7 (prefixe registre etendu) : +1 etat, mesure console (ligne C7 de
+     * hw_test_conformite : 4 cycles de plus que la meme instruction en prefixe court). */
+    uint32_t prefix_ext_states = 0;
+    /* ⚡ MUL/MULS/DIV/DIVS en forme registre aux ETATS DU CATALOGUE 900/L1 (mesures
+     * console : 22/18/28/24 cy et 30/36/46/52 cy), au lieu des durees mesurees en bloc
+     * que l'ancien modele a credit devait gonfler pour absorber son bus. */
+    bool     muldiv_catalogue = false;
+    mutable bool     bs_active = false;   /* vrai pendant step() seulement */
+    mutable uint32_t bs_d = 0;            /* cycles de bus de DONNEE, l'instruction en cours */
+    mutable uint32_t bs_last = 0xFFFFFFFFu;
+    static inline bool bus_is_8bit(uint32_t f) {
+        f &= kAddrMask;
+        return (f >= 0x200000u && f <= 0x3FFFFFu) || (f >= 0x800000u && f <= 0x9FFFFFu);
+    }
+    /* Un acces de donnee : un nouveau cycle de bus (4 cy) sauf s'il tombe dans le meme
+     * mot de 16 bits, dans le meme sens, que l'octet precedent. */
+    inline void bus_note(uint32_t a, uint32_t dir) const {
+        if (!bs_active || (a - fetch_window) < 8u) return;
+        const bool w16 = (a >= 0x004000u && a < 0x00C000u) || a >= 0xFF0000u;   /* RAM + K2GE + BIOS : 16 bits */
+        const uint32_t key = (w16 ? ((a >> 1) | 0x40000000u) : a) | (dir << 31);
+        if (key == bs_last) return;
+        bs_last = key;
+        bs_d += 4u;
+    }
+    /* Une prelecture a l'adresse f : rend son cout en cycles et les octets qu'elle livre. */
+    static inline int32_t bus_unit_cost(uint32_t f, int32_t& bytes) {
+        if (bus_is_8bit(f)) { bytes = 1; return 4; }   /* bus 8 bits : octet par octet */
+        bytes = (f & 1u) ? 1 : 2;                       /* mot aligne, ou l'octet impair seul */
+        return 4;
+    }
+    inline void bus_start_fetch() {
+        int32_t b; const int32_t c = bus_unit_cost(bs_fa, b);
+        bs_inf_left = c; bs_inf_bytes = b; bs_fa = (bs_fa + uint32_t(b)) & kAddrMask;
+    }
+    /* Prelit tant que la file a de la place et qu'il reste `avail` cycles de bus. */
+    inline void bus_prefetch(int32_t& avail) {
+        for (;;) {
+            if (bs_inf_left || bs_inf_bytes) {
+                if (bs_inf_left <= avail) {
+                    avail -= bs_inf_left; bs_q += bs_inf_bytes; bs_inf_left = 0; bs_inf_bytes = 0;
+                } else { bs_inf_left -= avail; return; }
+            }
+            int32_t b; (void)bus_unit_cost(bs_fa, b);
+            const int32_t cap = bus_is_8bit(bs_fa) ? kBusCapCart : kBusCap16;
+            if (cap - bs_q < b) return;
+            bus_start_fetch();
+        }
+    }
+    /* Regle une instruction de n octets, e cycles d'execution, d cycles de donnee.
+     * Rend sa duree en cycles. */
+    inline int32_t bus_settle(uint32_t pc0, int32_t n, int32_t e, int32_t d, bool taken, uint32_t npc) {
+        pc0 &= kAddrMask;
+        if (bs_fa_pending) { bs_fa = (pc0 + uint32_t(bs_q) + uint32_t(bs_inf_bytes)) & kAddrMask; bs_fa_pending = false; }
+        if (((pc0 + uint32_t(bs_q) + uint32_t(bs_inf_bytes)) & kAddrMask) != bs_fa) {
+            bs_q = 0; bs_inf_left = 0; bs_inf_bytes = 0; bs_fa = pc0;   /* PC change hors du modele */
+        }
+        int32_t t = 0;                    /* 1. les octets de l'instruction : ce qui manque cale */
+        int32_t take = bs_q < n ? bs_q : n;
+        bs_q -= take; n -= take;
+        while (n > 0) {
+            if (!bs_inf_left && !bs_inf_bytes) bus_start_fetch();
+            t += bs_inf_left; bs_inf_left = 0;
+            const int32_t got = bs_inf_bytes; bs_inf_bytes = 0;
+            take = got < n ? got : n; n -= take; bs_q += got - take;
+        }
+        int32_t bt = t;                   /* horloge du bus */
+        if (taken) {                      /* 2. redirection apres kBusRedirect cycles */
+            int32_t pre = kBusRedirect; bus_prefetch(pre); bt += kBusRedirect;
+            bs_q = 0; bs_inf_bytes = 0; bs_inf_left = 0;
+            bs_fa = npc & kAddrMask;
+        }
+        if (d > 0) {                      /* 3. les donnees, apres la prelecture en vol */
+            if (bs_inf_left || bs_inf_bytes) {
+                bt += bs_inf_left; bs_q += bs_inf_bytes; bs_inf_left = 0; bs_inf_bytes = 0;
+            }
+            bt += d;
+        }
+        const int32_t T = (t + e) > bt ? (t + e) : bt;
+        int32_t avail = T - bt;           /* 4. le reste de la fenetre prelit */
+        bus_prefetch(avail);
+        return T;
+    }
+    inline void bus_flush() { bs_q = 0; bs_inf_bytes = 0; bs_inf_left = 0; }
+    /* Etat de la file dans le blob de sauvegarde (bit 31 = present). bs_fa s'en deduit. */
+    inline uint32_t bus_pack() const {
+        return 0x80000000u | (uint32_t(bs_q) & 0xFFu) | ((uint32_t(bs_inf_left) & 0xFFu) << 8)
+             | ((uint32_t(bs_inf_bytes) & 0xFFu) << 16);
+    }
+    bool     bs_fa_pending = false;       /* bs_fa a recalculer depuis le PC (apres restauration) */
+    inline void bus_unpack(uint32_t v) {
+        bs_q = int32_t(v & 0xFFu); bs_inf_left = int32_t((v >> 8) & 0xFFu); bs_inf_bytes = int32_t((v >> 16) & 0xFFu);
+        bs_fa_pending = true;            /* l'ordre de restauration CPU / bloc aux n'est pas garanti */
+    }
+
+    /* INT-020 (Toshiba TMP95C061 p28-30, Figure 3.3.3 (1)): bit 3 / bit 7 of the
+     * priority registers 70H-7AH (IxxC) are the request flip-flop of the channel
+     * whose level sits in that nibble. READ: 1 = a request is pending. WRITE 0:
+     * clears it; write 1: no effect. The request itself lives in irq_pending. */
+    inline void adc_result_read() const {
+        Machine* self = const_cast<Machine*>(this);   /* a read with a side effect */
+        self->mem[kAdmodAddress] = uint8_t(mem[kAdmodAddress] & ~kAdmodEocf);
+        self->irq_pending &= ~(uint64_t(1) << kIrqVectorIndexIntAd);
+    }
+    inline uint8_t irq_request_bits(uint32_t a) const {
+        uint8_t bits = 0;
+        for (unsigned index = 0; index < 64; ++index) {
+            IrqPriorityReg r;
+            if (!irq_priority_register(index, r) || r.address != a) continue;
+            if (irq_pending & (uint64_t(1) << index)) bits |= r.high_nibble ? 0x80 : 0x08;
+        }
+        return bits;
+    }
+    inline void irq_clear_requests(uint32_t a, uint8_t v) {
+        for (unsigned index = 0; index < 64; ++index) {
+            IrqPriorityReg r;
+            if (!irq_priority_register(index, r) || r.address != a) continue;
+            /* INT-033 (p33): INTAD and INTRX are NOT cleared by an instruction --
+             * only by reset or by reading the A/D result / the receive buffer. */
+            if (index == kIrqVectorIndexIntAd || index == kIrqVectorSerialReceive) continue;
+            if (!(v & (r.high_nibble ? 0x80 : 0x08))) irq_pending &= ~(uint64_t(1) << index);
+        }
+    }
+
+    bool host_view = false;   /* ngpc_read_mem en cours : voir read8, MEM-803 */
     inline uint8_t read8(uint32_t a) const {
         a &= kAddrMask;
+        if (bus_sim) bus_note(a, 0);
+        /* ⚡ RELECTURE DES E/S MESURÉE (hw_test_io_readback v3, console 16/12/2026 : chaque
+         * registre écrit 00 puis FF et relu, sous DI). Seule la VUE DU CPU change : mem[]
+         * garde l'octet écrit, et ce que le cœur en tire (niveaux, minuteries) le lit dans
+         * mem[] directement -- jamais par read8 (cf. irq_level_of, core.cpp).
+         *  - 70H-7AH : les champs de NIVEAU se relisent 111 quoi qu'on écrive (00 et 66
+         *    relus 77) ; seuls les bits de demande (3 / 7) sont vivants. INT-020, MEM-803.
+         *  - TREG0-3 (22H 23H 26H 27H) : écriture seule, relus FF.
+         *  - TRUN 20H : bits 6-4 relus 1 (T4RUN/T5RUN n'existent pas ici) ; TFFCR 25H :
+         *    bits 7-6 et 3-2 (commandes) relus 1 ; TRDC 29H : bits 7-2 relus 1.
+         *  - Minuteries 16 bits 30H-39H, 40H-49H : relues FF ; T45CR 3AH relu 7F.
+         *    ⛔ y écrire le bit 7 de 3AH GÈLE la console (v2 de la ROM).
+         *  - SIO1 54H-57H : relus FF (canal absent).
+         *  T01MOD 24H, T23MOD 28H, SC0MOD 52H, BR0CR 53H : lecture/écriture ordinaires.
+         * L'HÔTE (ngpc_read_mem : débogueur, MCP, tests) voit l'octet ÉCRIT : un niveau
+         * relu 7 ne dit rien à celui qui inspecte un jeu. */
+        if (a >= 0x70 && a <= 0x7A)
+            return uint8_t((host_view ? (mem[a] & 0x77) : 0x77) | irq_request_bits(a));   // INT-020, MEM-803
+        if (a >= 0x20 && a <= 0x57 && !host_view) {
+            switch (a) {
+                case 0x20: return uint8_t(mem[a] | 0x70);
+                case 0x22: case 0x23: case 0x26: case 0x27: return 0xFF;
+                case 0x25: return uint8_t(mem[a] | 0xCC);
+                case 0x29: return uint8_t(mem[a] | 0xFC);
+                case 0x3A: return 0x7F;
+                default: break;
+            }
+            if ((a >= 0x30 && a <= 0x39) || (a >= 0x40 && a <= 0x49) || a >= 0x54) return 0xFF;
+        }
+        /* ADC-007 / INT-033 (Toshiba p171-173, p33): reading the HIGH byte of a result
+         * (ADREG04H/15H/26H/37H = 61H/63H/65H/67H) clears ADMOD<EOCF> and the INTAD
+         * request. The byte itself still reads from mem below. ngpc_read_mem (the
+         * host) saves and restores both, like SC0BUF. */
+        if ((a & ~0x6u) == 0x61) adc_result_read();
         // RAS.H: upper eight bits of the 515-clock subtraction counter
         // (K2GE Technical Reference, section 4-8). Reuse the live line phase.
         if (a == 0x008008) return uint8_t((kCyclesPerScanline - cycle_residue) >> 2);
+        /* CP.C strip 0x8C00-0x8C3F: bits 7-4 "do not exist as RAM. During read the
+         * value is fixed as 0 in K2GE mode" (K2GE Tech Ref p8, K2GE-013, conformite/,
+         * 2026-12-15). The byte keeps what was written (the renderer masks & 0x0F
+         * anyway); only the CPU's view loses the high nibble. K1GE-compatible mode
+         * (0x87E2 bit 7) is not specified by the doc: left as it was. */
+        if (a >= 0x008C00 && a <= 0x008C3F && !(mem[0x87E2] & 0x80)) return uint8_t(mem[a] & 0x0F);
+        /* ⚡ REGISTRES DE BUS EN ECRITURE SEULE : B0CS..B3CS, BEXCS (68H-6CH), DREFCR (5AH)
+         * et DMEMCR (5BH) se relisent FFH sur console (ROM hw_test_conformite, 15/12,
+         * O7 de conformite/chantiers/BUS.md). Le cœur rendait le dernier octet ecrit
+         * (17 17 03 03 02 / 00 00). MSAR/MAMR, eux, se relisent avec leur valeur.
+         * Sans effet connu : aucun jeu ne les lit (BUS.md § 5). */
+        if ((a >= 0x68 && a <= 0x6C) || a == 0x5A || a == 0x5B) return 0xFF;
         /* A flash chip in autoselect mode stops being memory: it answers its ID.
          * The check is two comparisons on the hot path and is worth it -- without
          * it the BIOS cannot identify the cartridge and refuses to boot it. */
@@ -1944,6 +2297,10 @@ struct Machine {
          * 2026-08-03 when the two were reconciled. Condemning test:
          * `test_sc0buf_reads_the_receive_buffer_not_the_byte_we_transmitted`. */
         if (a == 0x000050 && serial_link_enabled) {
+            /* INT-033 / INT-651 (Toshiba p33): reading the receive buffer clears the
+             * INTRX0 request flip-flop -- the only instruction that does. A host read
+             * (ngpc_read_mem) restores irq_pending. */
+            const_cast<Machine*>(this)->irq_pending &= ~(uint64_t(1) << kIrqVectorSerialReceive);
             if (serial_rx_pending) {
                 serial_rx_pending = false;
                 ++serial_rx_read_count;    /* debugger: the CPU really consumed it */
@@ -2130,7 +2487,7 @@ struct Machine {
      * propre etranglement (`vram_wait`) et n'a pas ete mesuree ici.
      * ⚡ Sauf avec `k2ge_access_as_ram` : la console les facture comme la RAM. */
     inline void charge_data_access(uint32_t a) const {
-        if (!data_access_cycles) return;
+        if (bus_sim || !data_access_cycles) return;
         a &= kAddrMask;
         const bool ram  = (a >= 0x004000u && a < 0x008000u);
         const bool cart = (a >= 0x200000u && a <= 0x3FFFFFu) ||

@@ -210,8 +210,12 @@ against a reference trace, and both are confirmed here.
 3. `INC/DEC #3,(mem)` with `n == 0` means **8**, not 0.
 4. `RET cc` still **consumes the addressing-mode operand bytes** and pays their
    cycle extra, then throws the address away.
-5. `LDIR/LDDR/CPIR/CPDR` loop **inside** the instruction — no interrupt can be
-   taken mid-block.
+5. `LDIR/LDDR` (byte and word) run in **slices of one item** (CPU-508, 2026-12-16):
+   between two items the main loop advances timers, lines and micro-DMA and takes an
+   accepted interrupt; the PC stays on the opcode and the copy resumes. Slices are not
+   counted as instructions (`run(1)` still runs a whole uninterrupted block) and the
+   final +2 cycles are billed on the last slice only. `CPIR/CPDR` still loop inside
+   the instruction (not sliced). Test: `tests/test_ldir_interruptible.py`.
 6. `CPI/CPD/CPIR/CPDR` take their pointer register from the **FIRST** byte, not
    the second.
 7. Pre-dec / post-inc step `data & 3 == 3` is **undefined** — a naive

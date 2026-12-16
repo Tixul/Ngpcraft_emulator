@@ -146,6 +146,7 @@ void store(Machine& m, ngpc_record_t* rec, uint32_t addr, uint32_t value, uint8_
                 m.note_lost_write(a); continue;
             }
             m.mem[a] = bytes[i];
+            if (m.bus_sim) m.bus_note(a, 1);
             /* VRAM-write wait (see Machine::vram_wait): the K2GE throttles CPU access to
              * display RAM DURING THE ACTIVE DRAWING PERIOD only -- in vblank the bus is
              * free, so a game that writes VRAM in vblank pays nothing. Confirmed by
@@ -163,8 +164,9 @@ void store(Machine& m, ngpc_record_t* rec, uint32_t addr, uint32_t value, uint8_
              * recouvrement -- un ajustement A TRAVERS une couche absorbante. */
             if (m.vram_wait && i == 0 && (!m.in_block_copy || m.block_pays_vram)
                 && a >= (m.k2ge_access_as_ram ? 0x8200u : 0x8000u) && a <= 0xBFFF
-                && !m.in_vblank())
-                m.access_wait += m.vram_wait;
+                && !m.in_vblank()) {
+                if (m.bus_sim) m.bs_d += m.vram_wait; else m.access_wait += m.vram_wait;
+            }
             m.note_write(a, bytes[i]);      // the write log; disarmed, this is 2 compares
             /* The RTC's registers are not plain I/O bytes: a write sets the clock --
              * or, at 0x98-0x9A, the alarm it should go off at. */
@@ -200,6 +202,13 @@ void store(Machine& m, ngpc_record_t* rec, uint32_t addr, uint32_t value, uint8_
     }
 }
 
+void push_frame(Machine& m, ngpc_record_t* rec, uint32_t pc, uint16_t sr) {
+    m.cpu.regs[NGPC_XSP] -= 4;
+    store(m, rec, m.cpu.regs[NGPC_XSP], pc, 4);
+    m.cpu.regs[NGPC_XSP] -= 2;
+    store(m, rec, m.cpu.regs[NGPC_XSP], sr, 2);
+}
+
 static inline void push32(Machine& m, ngpc_record_t* rec, uint32_t value) {
     m.cpu.regs[NGPC_XSP] -= 4;                      // pre-decrement, then store
     store(m, rec, m.cpu.regs[NGPC_XSP], value, 4);
@@ -215,6 +224,30 @@ static inline uint32_t pop32(Machine& m) {
  * it is, so the trap names the real offender. */
 uint8_t step(Machine& m, ngpc_record_t* rec) {
     ngpc_cpu_t& c = m.cpu;
+    /* PARKED ON A HALT: nothing is fetched until an interrupt clears `halted`.
+     * Reported AT the halt (PC - 1: HALT is one byte), with no cycles -- the halt
+     * itself was paid when it executed.
+     *
+     * ⚠️ ONLY IF THE BYTE BEFORE PC IS STILL A HALT. A parked CPU always has one there
+     * (it just executed it), and a restored savestate brings it back with its memory.
+     * A HOST that moves PC elsewhere -- `cpu(); pc = X; set_cpu()` from a debugger or a
+     * test bench, carrying the flag it read -- has not: it means "run from X", and
+     * that is what it gets. Checked here, at execution, not in ngpc_set_cpu: a restore
+     * may hand the CPU back before the memory, and the check must see both. Read
+     * through ngpc_read_mem, which leaves no trace (no hygiene, no log, no wait). */
+    if (c.halted) {
+        uint8_t prev = 0;
+        ngpc_read_mem(reinterpret_cast<ngpc_t*>(&m), (c.pc - 1u) & kAddrMask, &prev, 1);
+        if (prev != 0x05) c.halted = 0;
+    }
+    if (c.halted) {
+        if (rec) {
+            std::memset(rec, 0, sizeof(*rec));
+            rec->pc = (c.pc - 1u) & kAddrMask; rec->raw[0] = 0x05; rec->raw_len = 1;
+            rec->status = NGPC_HALTED;
+        }
+        return NGPC_HALTED;
+    }
     const uint32_t pc = c.pc;
     const uint8_t op = m.read8(pc);
 
@@ -316,15 +349,14 @@ uint8_t step(Machine& m, ngpc_record_t* rec) {
         }
 
         /* ret — 1 byte, 9 cycles.
-         * NOTE: the return address is NOT masked to 24 bits, because the Python
-         * reference core does not mask it either (verified by probe: a garbage
-         * stack yields PC=0x7C83085F). The reference is what gate G2 compares
-         * against, so masking here would BREAK equivalence and quietly bury the
-         * question. Whether silicon truncates PC to the 24-bit address bus is a
-         * real open question — but it is a FIDELITY question to settle against
-         * hardware/oracle, not something to "fix" unilaterally mid-port. */
+         * The 32-bit return address is kept WHOLE (CPU-213, settled on the console
+         * 2026-12-15, hw_test_conformite: RET to FF000000H+label, then a CALL pushed
+         * FF200D5DH -- bits 24-31 survive). The address goes to `pc` (24 bits, what
+         * the bus sees), the high byte to `pc_hi`. It used to land unmasked in `pc`
+         * for one instruction (region tests then missed the cart), and the next
+         * sequential step dropped the high byte the console keeps. */
         case 0x0E: {
-            c.pc = pop32(m);
+            load_pc32(c, pop32(m));
             finish(rec, m, pc, 1, 9, 1u << NGPC_XSP);
             return NGPC_OK;
         }
@@ -334,7 +366,7 @@ uint8_t step(Machine& m, ngpc_record_t* rec) {
             const int16_t disp = int16_t(fetch16(m, pc + 1));
             const uint32_t ret_addr = (pc + 3) & kAddrMask;
             c.pc = (ret_addr + uint32_t(int32_t(disp))) & kAddrMask;
-            push32(m, rec, ret_addr);
+            push32(m, rec, full_pc(c, ret_addr));          // CPU-213: relative, keeps pc_hi
             finish(rec, m, pc, 3, 10, 1u << NGPC_XSP);
             return NGPC_OK;
         }
@@ -446,7 +478,9 @@ uint8_t step(Machine& m, ngpc_record_t* rec) {
         case 0x15: case 0x19: {                         // pop A / pop F
             const uint8_t v = m.read8(c.regs[NGPC_XSP]);
             c.regs[NGPC_XSP] += 1;
-            if (op == 0x15) set_r8(c, 1, v); else c.flags = v;
+            /* F has no bit 5 and no bit 3 (CPU-211): POP F of FFH then PUSH F gives
+             * D7H on the console (hw_test_conformite, 2026-12-15). */
+            if (op == 0x15) set_r8(c, 1, v); else c.flags = uint8_t(v & kFlagsMask);
             c.pc = (pc + 1) & kAddrMask;
             finish(rec, m, pc, 1, 4, 1u << NGPC_XSP);
             return NGPC_OK;
@@ -478,21 +512,31 @@ uint8_t step(Machine& m, ngpc_record_t* rec) {
                               | uint16_t(1u << 15);                 // SYSM
             const uint32_t ret = (pc + 1) & kAddrMask;
 
-            /* SR goes down FIRST, then PC -- so PC ends up ON TOP, which is
-             * exactly what RETI pops first. Pushing them the other way round
-             * leaves RETI restoring the SR as a program counter. */
-            c.regs[NGPC_XSP] -= 2;
-            store(m, rec, c.regs[NGPC_XSP], sr, 2);
-            c.regs[NGPC_XSP] -= 4;
-            store(m, rec, c.regs[NGPC_XSP], ret, 4);
+            /* PC goes down FIRST, then SR -- so SR ends up ON TOP, at (XSP), and
+             * the PC above it at (XSP+2). Toshiba says so three times (datasheet
+             * p20-21, 900/H manual p155, 900/L1 catalogue p130) and the console
+             * confirmed it (hw_test_conformite, 2026-12-15: SR 8844H at (XSP)).
+             * The core had it the other way round for years: invisible to a plain
+             * RETI, wrong for anything that READS the frame (INT-601). */
+            push_frame(m, rec, full_pc(c, ret), sr);
 
-            c.pc = fetch32(m, 0xFFFF00u + 4u * n);
+            c.cregs[0x3C] = (c.cregs[0x3C] + 1u) & 0xFFFFu;   // INTNEST +1 (INT-012)
+            load_pc32(c, fetch32(m, 0xFFFF00u + 4u * n));
             finish(rec, m, pc, 1, 19, 1u << NGPC_XSP);
             return NGPC_OK;
         }
 
-        /* halt — the CPU stops until an interrupt. Not an error: a terminal. */
+        /* halt — the CPU stops until an interrupt. Not an error: a terminal.
+         * ⛔ THE PC MOVES PAST IT (CPU-708 / INT-672, conformite/, 2026-12-15).
+         * Toshiba TMP95C061 p34: the interrupt that releases a HALT is processed
+         * and execution resumes "from the instruction following the HALT". This
+         * used to leave PC ON the halt, so the IRQ pushed the halt's own address
+         * and RETI re-parked the CPU: `halt ; inc (counter)` never counted. Games
+         * whose work lives in their ISRs could not tell. The Python core already
+         * advanced (test_execute_halt_advances_pc_then_stops_cpu). */
         case 0x05: {
+            c.pc = (pc + 1u) & kAddrMask;
+            c.halted = 1;
             if (rec) { rec->pc = pc; rec->raw[0] = op; rec->raw_len = 1;
                        rec->cycles = 6; rec->status = NGPC_HALTED; }
             return NGPC_HALTED;
@@ -525,12 +569,14 @@ uint8_t step(Machine& m, ngpc_record_t* rec) {
         case 0x03: case 0x07: {
             const bool is_reti = (op == 0x07);
             uint32_t new_pc = 0;
-            if (is_reti) {                              // RETI pops PC first, then SR
+            /* RETI: "Temp <- (XSP), PC <- (XSP+2), SR <- Temp, XSP <- XSP + 6"
+             * -- SR is on top of the frame, the 32-bit PC above it (INT-601). */
+            const uint16_t sr = fetch16(m, c.regs[NGPC_XSP]);
+            c.regs[NGPC_XSP] += 2;
+            if (is_reti) {
                 new_pc = fetch32(m, c.regs[NGPC_XSP]);
                 c.regs[NGPC_XSP] += 4;
             }
-            const uint16_t sr = fetch16(m, c.regs[NGPC_XSP]);
-            c.regs[NGPC_XSP] += 2;
 
             const uint8_t next_rfp = uint8_t((sr >> 8) & 0x03);
             if (next_rfp != c.rfp) {
@@ -538,11 +584,14 @@ uint8_t step(Machine& m, ngpc_record_t* rec) {
                 c.rfp = next_rfp;
                 for (unsigned i = 0; i < 4; ++i) c.regs[i] = c.banks[c.rfp][i];
             }
-            c.sr_raw    = sr;
-            c.flags     = uint8_t(sr & 0xFF);
+            c.sr_raw    = uint16_t(sr & ~uint16_t(0xFF & ~kFlagsMask));
+            c.flags     = uint8_t(sr & kFlagsMask);    // bits 5 and 3 do not exist (CPU-211)
             c.iff_level = uint8_t((sr >> 12) & 0x07);
+            if (is_reti)                                // INTNEST -1 (INT-006), RETI only
+                c.cregs[0x3C] = (c.cregs[0x3C] - 1u) & 0xFFFFu;
 
-            c.pc = is_reti ? new_pc : ((pc + 1) & kAddrMask);
+            if (is_reti) load_pc32(c, new_pc);          // CPU-213: the frame's 32 bits
+            else         c.pc = (pc + 1) & kAddrMask;
             finish(rec, m, pc, 1, is_reti ? 12 : 4, 1u << NGPC_XSP);
             return NGPC_OK;
         }
@@ -596,11 +645,18 @@ uint8_t step(Machine& m, ngpc_record_t* rec) {
         /* jp #16 / jp #24 — absolute jumps. 5 / 6 cycles. */
         case 0x1A: {
             c.pc = fetch16(m, pc + 1);
+            c.pc_hi = 0;                                  // absolute: zero-extended (ASSUMED)
             finish(rec, m, pc, 3, 5, 0);
             return NGPC_OK;
         }
         case 0x1B: {
+            /* ⚠️ fetch32 reads ONE BYTE PAST the instruction (CPU-723). Reading three
+             * bytes like call #24 was tried on 2026-12-15 and moved the console-measured
+             * raster burst (a_rash_calib_v22: B 82 -> 83, test_access_cost_silicon): the
+             * calibrated fetch billing agrees with the extra byte -- the 900/H prefetches
+             * ahead anyway. Left as is until the bus model (conformite/chantiers/BUS.md). */
             c.pc = fetch32(m, pc + 1) & 0x00FFFFFFu;   // 24-bit immediate
+            c.pc_hi = 0;                                  // zero-extended (ASSUMED, CPU-213)
             finish(rec, m, pc, 4, 6, 0);
             return NGPC_OK;
         }
@@ -611,8 +667,9 @@ uint8_t step(Machine& m, ngpc_record_t* rec) {
         case 0x1C: {
             const uint32_t target = fetch16(m, pc + 1);
             const uint32_t ret_addr = (pc + 3) & kAddrMask;
+            push32(m, rec, full_pc(c, ret_addr));         // CPU-213: the high byte goes too
             c.pc = target;
-            push32(m, rec, ret_addr);
+            c.pc_hi = 0;                                  // absolute: zero-extended (ASSUMED)
             finish(rec, m, pc, 3, 9, 1u << NGPC_XSP);
             return NGPC_OK;
         }
@@ -624,8 +681,9 @@ uint8_t step(Machine& m, ngpc_record_t* rec) {
                                   | (uint32_t(m.read8(pc + 2)) << 8)
                                   | (uint32_t(m.read8(pc + 3)) << 16);
             const uint32_t ret_addr = (pc + 4) & kAddrMask;
+            push32(m, rec, full_pc(c, ret_addr));         // CPU-213: the high byte goes too
             c.pc = target;
-            push32(m, rec, ret_addr);
+            c.pc_hi = 0;                                  // absolute: zero-extended (ASSUMED)
             finish(rec, m, pc, 4, 10, 1u << NGPC_XSP);
             return NGPC_OK;
         }
@@ -633,7 +691,7 @@ uint8_t step(Machine& m, ngpc_record_t* rec) {
         /* retd d16 — RET, then ADD XSP, d16 (frame teardown). 3 bytes, 11 cycles. */
         case 0x0F: {
             const int16_t adjust = int16_t(fetch16(m, pc + 1));
-            c.pc = pop32(m);
+            load_pc32(c, pop32(m));                       // CPU-213, as RET
             c.regs[NGPC_XSP] += uint32_t(int32_t(adjust));
             finish(rec, m, pc, 3, 11, 1u << NGPC_XSP);
             return NGPC_OK;
@@ -670,6 +728,41 @@ uint8_t step(Machine& m, ngpc_record_t* rec) {
             break;
     }
 
+    /* ⚡ THE DUMMY CODES RAISE INTUNDEF (CPU-202 / CPU-304). The 900/L1 catalogue
+     * parks dummies at 01H and 04H (the 900's NORMAL / MAX) and at 1AH, 1BH, 3BH,
+     * 3FH as the second byte of the register group. The core used to STOP on them;
+     * the console takes the undefined-instruction interrupt, vector 0xFFFF08, whose
+     * BIOS handler (0xFF2305) switches the console off -- hw_test_conformite test A,
+     * 2026-12-15. Same frame as SWI (push_frame), INTNEST + 1. The PC pushed is the
+     * address after the code; the handler ignores it, and no test can tell. */
+    {
+        /* ⛔ PEEK THE CODE BYTES, NEVER read8 THEM: read8 counts each byte it reads
+         * into `fetch_bytes`, the prefetch queue's bill, so a look-ahead here made
+         * every register-prefix instruction 4 cycles dearer (found by the silicon
+         * gate, v22, at the first `ld DE,0`). The decoder reads them again anyway. */
+        uint8_t ulen = 0;
+        if (op == 0x01 || op == 0x04) ulen = 1;
+        else if (op >= 0xC8 && op <= 0xEF && (op & 0x08)) {
+            const uint8_t s = m.mem[(pc + 1) & kAddrMask];
+            if (s == 0x1A || s == 0x1B || s == 0x3B || s == 0x3F) ulen = 2;
+        } else if (op == 0xC7 || op == 0xD7 || op == 0xE7) {
+            const uint8_t s = m.mem[(pc + 2) & kAddrMask];
+            if (s == 0x1A || s == 0x1B || s == 0x3B || s == 0x3F) ulen = 3;
+        }
+        if (ulen) {
+            const uint16_t sr = uint16_t(c.flags)
+                              | uint16_t((c.rfp & 0x03) << 8)
+                              | uint16_t(1u << 11)                  // MAX
+                              | uint16_t((c.iff_level & 0x07) << 12)
+                              | uint16_t(1u << 15);                 // SYSM
+            push_frame(m, rec, full_pc(c, (pc + ulen) & kAddrMask), sr);
+            c.cregs[0x3C] = (c.cregs[0x3C] + 1u) & 0xFFFFu;
+            load_pc32(c, fetch32(m, 0xFFFF08u));
+            finish(rec, m, pc, ulen, 19, 1u << NGPC_XSP);   // cost: as SWI (no figure)
+            return NGPC_OK;
+        }
+    }
+
     /* The memory-operand families (first byte >= 0x80). This is the bulk of the
      * ISA: one effective-address decoder x one sub-opcode table, replacing what
      * the Python core spreads over thousands of lines of linear chain. */
@@ -688,6 +781,12 @@ uint8_t step(Machine& m, ngpc_record_t* rec) {
                 return st;
             }
             c.pc = jumped ? new_pc : ((pc + len) & kAddrMask);
+            /* ⚠️ NO "+1 state" for an extension register code (C7/D7/E7), although
+             * Toshiba lists one (900/H p157, table (10) "r : +1" -- TIMING-901). Tried on
+             * 2026-12-15: corpus_gate went 0.12 % -> 0.15 % against the console and 66 of
+             * 83 games shifted. The extra BYTE is already paid by the prefetch model, so
+             * the state looks double-counted here. Settle it with the bus model
+             * (conformite/chantiers/BUS.md), not as a doc fix. */
             finish(rec, m, pc, len, cyc, 0);
             return NGPC_OK;
         }
@@ -698,7 +797,8 @@ uint8_t step(Machine& m, ngpc_record_t* rec) {
                 c.pc = pc;
                 return st;
             }
-            c.pc = jumped ? new_pc : ((pc + len) & kAddrMask);
+            /* CPU-508: a block transfer that paused between two slices stays put. */
+            c.pc = m.block_slice_paused ? pc : jumped ? new_pc : ((pc + len) & kAddrMask);
             finish(rec, m, pc, len, cyc, 0);
             return NGPC_OK;
         }

@@ -107,5 +107,56 @@ class BiosHandoffRegisterTests(unittest.TestCase):
                 self.assertEqual(cpu.regs[idx], 0, f"{NAMES[idx]} was seeded anyway")
 
 
+
+def _rom_with_header() -> bytes:
+    rom = bytearray(0x80000)                            # 512 KiB, like hw_test_entry_page
+    rom[0x1C:0x20] = (0x200040).to_bytes(4, "little")
+    rom[0x20:0x23] = bytes([0x34, 0x12, 0x05])          # software ID, version
+    rom[0x23] = 0x00                                    # mono system byte
+    rom[0x24:0x30] = b"ENTRY_PG    "
+    rom[0x40] = 0x00                                    # nop
+    return bytes(rom)
+
+
+@unittest.skipUnless(native.available(), "native core not built")
+class BiosHandoffSystemPageTests(unittest.TestCase):
+    """The system page at the cart's FIRST instruction (console 2026-12-16,
+    HW-test/hw_test_entry_page: everything copied before any write)."""
+
+    def test_the_header_is_copied_like_the_bios_does(self) -> None:
+        with native.NativeMachine(_rom_with_header()) as m:
+            m.reset(bios_handoff=True)
+            self.assertEqual(m.read(0x6C00, 8), bytes([0x40, 0x00, 0x20, 0x00, 0x34, 0x12, 0x05, 0x00]),
+                             "entry, ID, version -- and 0x6C07 stays 00, the system byte goes to 0x6F90")
+            self.assertEqual(m.read(0x6C08, 12), b"ENTRY_PG    ")
+            self.assertEqual(m.read(0x6F90, 1)[0], 0x00)
+
+    def test_the_constant_bytes_the_console_showed(self) -> None:
+        with native.NativeMachine(_rom_with_header()) as m:
+            m.reset(bios_handoff=True)
+            self.assertEqual(m.read(0x6C18, 4), bytes([0xC1, 0x01, 0x58, 0x02]))
+            self.assertEqual(m.read(0x6C24, 2), bytes([0x0A, 0xDC]))
+            self.assertEqual(m.read(0x6C7A, 4), bytes([0xA5, 0xA5, 0xA5, 0x5A]))
+            self.assertEqual(m.read(0x6DD8, 8), bytes([0xFF, 0x0F, 0xDD, 0x0D, 0xBB, 0x0B, 0x99, 0x09]))
+            self.assertEqual(m.read(0x6F84, 3), bytes([0x40, 0x00, 0x00]), "6F84 = 40, 6F86 = 00")
+            self.assertEqual(m.read(0x00B2, 1)[0], 0x01)
+            self.assertEqual(m.read(0x00BC, 1)[0], 0xFC)
+            self.assertEqual(m.read(0x8102, 2), bytes([0x04, 0x07]))
+            self.assertEqual(m.read(0x87F4, 1)[0], 0x80)
+
+    def test_6F92_and_6E86_follow_the_flash_card_type(self) -> None:
+        with native.NativeMachine(_rom_with_header()) as m:
+            m.reset(bios_handoff=True)
+            t = m.read(0x6C58, 1)[0]
+            self.assertEqual(t, 1, "a 512 KiB cart is a 4 Mbit chip")
+            self.assertEqual(m.read(0x6F92, 1)[0], t, "console: 01")
+            self.assertEqual(m.read(0x6E86, 1)[0], 0x0A, "console: 0A")
+
+    def test_sr_has_Z_set_at_entry(self) -> None:
+        with native.NativeMachine(_rom_with_header()) as m:
+            m.reset(bios_handoff=True)
+            self.assertTrue(m.cpu().flags & 0x40, "console SR = F840")
+
+
 if __name__ == "__main__":
     unittest.main()

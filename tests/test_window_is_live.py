@@ -82,7 +82,8 @@ class WindowIsLiveTests(unittest.TestCase):
 
     # --- driving the beam to a chosen line, the way the hardware exposes it -------
     def _line(self) -> int:
-        return self.m.read(RASV, 1)[0]
+        # The line ON SCREEN: RAS.V names the line being prepared, one ahead (INT-454).
+        return (self.m.read(RASV, 1)[0] - 1) % 199
 
     def _run_to_line(self, line: int) -> None:
         for _ in range(4000):                    # bounded: never spin on a stuck raster

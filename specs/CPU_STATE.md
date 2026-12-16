@@ -15,7 +15,10 @@ Current source references:
 Modeled architecture:
 - 32-bit registers:
   - `XWA`, `XBC`, `XDE`, `XHL`, `XIX`, `XIY`, `XIZ`, `XSP`
-- `PC` (24-bit address bus, stored as int)
+- `PC` (24-bit address bus, stored as int). The C++ core also keeps the register's
+  bits 24-31 in `pc_hi` (CPU-213, measured on the console 2026-12-15: they are
+  ignored for the ADDRESS but kept in the register, so RET/RETI load them and the
+  next CALL pushes them). `pc` stays the 24-bit address.
 - `SR` raw 16-bit (optional cache; canonical state lives in the fields below)
 - visible flag set `F` with all six TLCS-900/H ALU flags:
   - `SF` (sign)
@@ -115,6 +118,9 @@ The emulator therefore does not need:
 - automatic reset values for the TLCS-900/H control-register file
 - DMA engine side effects behind `DMAS/DMAD/DMAC/DMAM`
 - IRQ paths that would initialize `INTNEST` from an unknown prior state
+  (the C++ core now decodes it at control register 3CH and counts it, +1 on every
+  accepted interrupt and -1 on RETI -- CPU-914 / INT-005; what the console reads
+  there, DB59H, is still to be explained)
 
 ## 8. CLI surfaces
 

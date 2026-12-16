@@ -39,8 +39,9 @@ class KnownQuirkTests(unittest.TestCase):
         # so on 2026-07-03, and its matcher was intercepting ordinary word-MEMORY
         # instructions -- it read raw[1] as a sub-opcode to safe-list, but in a memory
         # family raw[1] is an ADDRESS byte. Three commercial ROMs were being stopped by it.
-        self.assertEqual(database.database_version, "2026-07-12.v13")
-        self.assertEqual(database.entry_count, 2)
+        # v14 RETIRED `cpu.link_xiy_large_frame`: console ROM hw_test_link_xiy, 2026-12-15.
+        self.assertEqual(database.database_version, "2026-12-15.v14")
+        self.assertEqual(database.entry_count, 1)
 
     def test_known_quirk_match_carries_non_empty_source_attribution(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -62,21 +63,17 @@ class KnownQuirkTests(unittest.TestCase):
             first = match.sources[0]
             self.assertTrue(first.document)
 
-    def test_known_quirk_match_for_link_xiy_carries_source_attribution(self) -> None:
+    def test_large_link_xiy_is_no_longer_a_quirk_console_cleared_it(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             rom_path = Path(tmpdir) / "demo.ngc"
             self._write_demo_rom(rom_path, 0x00200040, b"\xED\x0C\x08\x00")
             bus = load_read_bus(rom_path)
             decoded = decode_instruction_at(bus, 0x00200040)
 
-            match = match_known_silicon_broken(decoded)
-
-            self.assertIsNotNone(match)
-            assert match is not None
-            self.assertEqual(match.quirk_id, "cpu.link_xiy_large_frame")
-            self.assertGreaterEqual(len(match.sources), 1)
-            for source in match.sources:
-                self.assertTrue(source.document)
+            # Console ROM hw_test_link_xiy (2026-12-15): Toshiba result, 0 gap. Retired.
+            self.assertIsNone(match_known_silicon_broken(decoded))
+            self.assertIsNone(decoded.warning)
+            self.assertEqual(load_known_quirk_database().entry_count, 1)
 
     def test_match_known_silicon_broken_flags_d0_alu_immediate_form(self) -> None:
         # Renamed + re-pointed off the retired `D0 FA` "non-immediate" fixture:
@@ -119,18 +116,14 @@ class KnownQuirkTests(unittest.TestCase):
             assert match is not None
             self.assertEqual(match.quirk_id, "cpu.d8_df_register_to_register")
 
-    def test_match_known_silicon_broken_flags_large_link_xiy(self) -> None:
+    def test_match_known_silicon_broken_lets_large_link_xiy_run(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             rom_path = Path(tmpdir) / "demo.ngc"
             self._write_demo_rom(rom_path, 0x00200040, b"\xED\x0C\x08\x00")
             bus = load_read_bus(rom_path)
             decoded = decode_instruction_at(bus, 0x00200040)
 
-            match = match_known_silicon_broken(decoded)
-
-            self.assertIsNotNone(match)
-            assert match is not None
-            self.assertEqual(match.quirk_id, "cpu.link_xiy_large_frame")
+            self.assertIsNone(match_known_silicon_broken(decoded))
 
     def test_match_known_silicon_broken_skips_targeted_safe_d8_83_exception(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

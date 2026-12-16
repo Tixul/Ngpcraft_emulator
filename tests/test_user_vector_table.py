@@ -72,25 +72,25 @@ def test_the_default_handler_is_a_reti() -> None:
     assert bios[stub - 0xFF0000] == 0x07, "TLCS-900 RETI is opcode 0x07"
 
 
-def test_native_core_agrees_with_the_python_core() -> None:
-    session = EmulatorSession(str(ROM_PATH), bios_path=str(BIOS_PATH))
-    stub = session.bios_default_user_handler()
+def test_native_core_seeds_every_slot_with_the_bios_reti() -> None:
+    """Every slot points at ONE stub inside the BIOS, and that stub returns.
 
+    Was "the native core agrees with the Python core" -- frozen on 16/12/2026 (see
+    tests/conftest.py). The same facts, checked against the BIOS image itself."""
     machine = native.NativeMachine(ROM_PATH.read_bytes(), bios=BIOS_PATH.read_bytes())
     machine.reset(bios_handoff=True)
 
     table = machine.read(USER_VECTOR_TABLE_BASE, USER_VECTOR_TABLE_SLOTS * 4)
-    for slot in range(USER_VECTOR_TABLE_SLOTS):
-        word = int.from_bytes(table[slot * 4 : slot * 4 + 4], "little")
-        assert word == stub, f"native slot {slot} disagrees with the Python core"
+    words = {int.from_bytes(table[s * 4 : s * 4 + 4], "little")
+             for s in range(USER_VECTOR_TABLE_SLOTS)}
+    assert len(words) == 1, f"the slots disagree: {sorted(hex(w) for w in words)}"
+    stub = words.pop()
+    assert stub >= 0xFF0000, "the default handler must point INTO the BIOS"
+    assert BIOS_PATH.read_bytes()[stub - 0xFF0000] == 0x07, "TLCS-900 RETI is opcode 0x07"
 
 
 def test_no_bios_means_no_invented_address() -> None:
     """A table seeded with a guess is worse than one left alone: it JUMPS there."""
-    session = EmulatorSession(str(ROM_PATH))  # no BIOS attached
-    assert session.bios_default_user_handler() is None
-    assert HINT_USER_HOOK not in session.memory
-
     machine = native.NativeMachine(ROM_PATH.read_bytes())  # no BIOS
     machine.reset(bios_handoff=True)
     table = machine.read(USER_VECTOR_TABLE_BASE, USER_VECTOR_TABLE_SLOTS * 4)

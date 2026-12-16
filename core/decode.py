@@ -57,7 +57,7 @@ CONTROL_REGISTER_NAMES = {
     0x24: "DMAC1", 0x26: "DMAM1",
     0x28: "DMAC2", 0x2A: "DMAM2",
     0x2C: "DMAC3", 0x2E: "DMAM3",
-    0x30: "INTNEST",
+    0x3C: "INTNEST",   # CPU-914: 3CH (asm900 `ldc wa,INTNEST` = D8 2F 3C), not 30H
 }
 
 
@@ -139,7 +139,7 @@ def control_register_name(control_code: int) -> str:
 def _control_register_size_kind(control_code: int) -> str | None:
     if control_code in (0x00, 0x04, 0x08, 0x0C, 0x10, 0x14, 0x18, 0x1C):
         return "long"
-    if control_code in (0x20, 0x24, 0x28, 0x2C, 0x30):
+    if control_code in (0x20, 0x24, 0x28, 0x2C, 0x3C):
         return "word"
     if control_code in (0x22, 0x26, 0x2A, 0x2E):
         return "byte"
@@ -667,11 +667,8 @@ def _decode_prefixed_register(pc: int, data: bytes) -> _DecodedInstruction | Non
 
     if second == 0x0C:
         disp16 = _s16(data, 2)
-        if reg == "XIY" and disp16 >= 5:
-            warning = _merge_warnings(
-                warning,
-                "!BROKEN LINK XIY, N when N >= 5 on NGPC silicon",
-            )
+        # No "broken LINK XIY" warning any more: console ROM hw_test_link_xiy (2026-12-15)
+        # gives the Toshiba result for every frame size tried (quirks_db v14).
         return _DecodedInstruction(length=4, mnemonic="link", operands=f"{reg}, {disp16}", warning=warning)
 
     if second == 0x0D:

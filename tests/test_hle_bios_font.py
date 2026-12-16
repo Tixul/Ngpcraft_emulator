@@ -174,5 +174,52 @@ class HleBiosFontTest(unittest.TestCase):
         self.assertEqual(gen_crt0.rasterise_font_2bpp(), self.font)
 
 
+    # ---- BIOS-311: the 256 codes past ASCII ---------------------------------
+
+    def test_katakana_are_there_and_each_its_own_shape(self):
+        """⛔ BIOS-311. Retail SYSFONTSET loads half-width katakana at 0xA1-0xDF
+        (JIS X 0201) and games print Japanese with it. This image used to leave
+        them all blank: a Japanese menu came out as nothing at all."""
+        seen = {}
+        for code in range(0xA1, 0xE0):
+            key = tuple(glyph(self.font, chr(code)))
+            with self.subTest(code=hex(code)):
+                self.assertTrue(any("#" in r for r in key), f"0x{code:02X} is blank")
+                self.assertNotIn(key, seen, f"0x{code:02X} is drawn like 0x{seen.get(key, 0):02X}")
+            seen[key] = code
+
+    def test_hiragana_are_there(self):
+        """を..そ at 0x86-0x9F and た..ん at 0xE0-0xFD, plus the two voicing
+        marks at 0xFE/0xFF, where the console's own font keeps them."""
+        for code in list(range(0x86, 0xA0)) + list(range(0xE0, 0x100)):
+            with self.subTest(code=hex(code)):
+                self.assertTrue(
+                    any("#" in r for r in glyph(self.font, chr(code))),
+                    f"0x{code:02X} is blank",
+                )
+
+    def test_clock_kanji_arrows_and_gauges_are_there(self):
+        """年月日火水木金土 at 0x14-0x1B, ▶◀▼▲ at 0x10-0x13, and a gauge that
+        fills one column more at each code from 0x08 to 0x0F."""
+        for code in list(range(0x10, 0x1C)) + list(range(0x02, 0x07)):
+            with self.subTest(code=hex(code)):
+                self.assertTrue(any("#" in r for r in glyph(self.font, chr(code))))
+        for n in range(1, 9):
+            rows = glyph(self.font, chr(0x07 + n))
+            self.assertEqual(rows, ["#" * n + "." * (8 - n)] * 8, hex(0x07 + n))
+
+    def test_the_snk_logo_codes_stay_blank(self):
+        """0x1C-0x1F are SNK's logo in the retail font: a trademark, not ours to
+        draw. Blank on purpose."""
+        for code in range(0x1C, 0x20):
+            self.assertFalse(any("#" in r for r in glyph(self.font, chr(code))), hex(code))
+
+    def test_kana_keep_the_gap_to_the_next_line_and_column(self):
+        for code in list(range(0x86, 0xA0)) + list(range(0xA1, 0x100)):
+            rows = glyph(self.font, chr(code))
+            with self.subTest(code=hex(code)):
+                self.assertEqual(rows[7], "." * 8)
+                self.assertTrue(all(r[-1] == "." for r in rows))
+
 if __name__ == "__main__":
     unittest.main()

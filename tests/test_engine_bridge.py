@@ -152,7 +152,7 @@ class EngineBridgeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             rom_path = Path(tmpdir) / "demo.ngc"
             req_path = Path(tmpdir) / "bridge_request.json"
-            self._write_demo_rom(rom_path, 0x00200040, b"\xD8\x2F\x30")
+            self._write_demo_rom(rom_path, 0x00200040, b"\xD8\x2F\x3C")
             request = self._base_request(rom_path, "capture-eventlog")
             request["runtime"]["seed_registers"] = {"XWA": 0}  # type: ignore[index]
             request["runtime"]["seed_xsp"] = None  # type: ignore[index]
@@ -193,7 +193,7 @@ class EngineBridgeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             rom_path = Path(tmpdir) / "demo.ngc"
             req_path = Path(tmpdir) / "bridge_request.json"
-            self._write_demo_rom(rom_path, 0x00200040, b"\xD8\x2F\x30")
+            self._write_demo_rom(rom_path, 0x00200040, b"\xD8\x2F\x3C")
             request = self._base_request(rom_path, "capture-eventlog")
             request["runtime"]["seed_registers"] = {"XWA": 0, "INTNEST": 0x1234}  # type: ignore[index]
             request["runtime"]["seed_xsp"] = None  # type: ignore[index]

@@ -242,7 +242,7 @@ NGPC_API void ngpc_reset(ngpc_t* h, int reset_mode) {
         m->in_bios_warm_up = false;
     }
 
-    m->reset_memory();
+    m->reset_memory(reset_mode == kResetBiosBoot);   /* cold boot: Toshiba reset page */
 
     std::memset(&m->cpu, 0, sizeof(m->cpu));
     m->cpu.pc = m->rom_entry_point();
@@ -263,12 +263,33 @@ NGPC_API void ngpc_reset(ngpc_t* h, int reset_mode) {
         m->cpu.pc = uint32_t(m->read8(slot))
                   | (uint32_t(m->read8(slot + 1)) << 8)
                   | (uint32_t(m->read8(slot + 2)) << 16);
+        if (!been_here_before) {
+            /* CPU-002 (Toshiba TMP95C061 p15/p17/p22): a RESET sets XSP = 100H and
+             * IFF2..0 = 111 -- every maskable interrupt refused until the BIOS lowers
+             * the mask. The memset above left IFF = 0 (all ACCEPTED from the first
+             * instruction, with INTE0AD/INTE45 already armed by the reset page) and
+             * XSP = 0. RFP = 0 and MAX = 1 were already right. */
+            m->cpu.regs[NGPC_XSP] = 0x100;
+            m->cpu.iff_level      = 7;
+        }
         if (been_here_before) {
             m->cpu.regs[NGPC_XSP] = kBiosBootXsp;   /* a system call needs a stack */
+            /* ⛔ A RESUME IS NOT A RESET: THE WATCHDOG IS OFF. Switching the console off
+             * is the BIOS's POWER handler (0xFF1830: `ld (6E),14h ; ld (6F),B1h`), which
+             * disarms the watchdog before the CPU stops -- the CPU is stopped, not reset,
+             * so WDMOD still reads 14H when POWER brings it back. The resume code then
+             * keeps WDTE as it finds it (0xFF10C2: `A = (6E) & F2h | 14h`). Starting it
+             * from the Toshiba reset page instead (WDMOD = 80H, armed, 2^16 clocks) got
+             * it bitten in its own wait-for-VBlank (0xFF112F, two VBlanks without a
+             * refresh), and INTWD sends it back to 0xFF1074 -- every frame, for ever: a
+             * white screen instead of the intro on every launch of a configured console
+             * (Tixul, 15/12; test_bios_boot::test_a_configured_console_plays_its_intro). */
+            m->mem[kWatchdogModeIo] = 0x14;
         }
     }
     m->scanline = m->frame_count = m->cycle_residue = 0;
     m->irq_pending = 0;
+    m->block_resume_pc = 0xFFFFFFFFu;   /* CPU-508: no LDIR half way through */
     m->power_nmi_count = 0;
     m->adc_busy = false;
     m->adc_cycles_remaining = 0;
@@ -360,6 +381,76 @@ NGPC_API void ngpc_reset(ngpc_t* h, int reset_mode) {
         m->cpu.rfp            = 0;
         m->seed_user_vector_table();
 
+        /* ⚖️ THE SYSTEM PAGE AS THE BIOS LEAVES IT AT THE CARTRIDGE'S FIRST INSTRUCTION
+         * (conformite/, console 2026-12-16, ROM HW-test/hw_test_entry_page: it copies the
+         * registers, 0x6C00-0x6FFF, the I/O page and the K2GE registers BEFORE writing
+         * anything). Of the bytes the console showed, 118 agreed with the REAL BIOS run in
+         * this core and NOT with this hand-off, which used to leave them zero. Those are
+         * what follows -- plus the rest of the same pattern, taken from the real BIOS at
+         * the entry breakpoint and kept only where ten cartridges agree (colour and mono,
+         * 512 KiB to 2 MiB). Bytes that change from game to game without a rule
+         * (0x6E82-0x6E84, 0x6E94, 0x6C49-0x6C4B) and those the console contradicted
+         * (0x6C14, 0x6C21: launched from a GameDrive) are left alone.
+         *
+         * The BIOS copies the cartridge header: entry address, software ID, version, then
+         * the 12-character title; the system byte (header 0x23) does NOT go to 0x6C07 but
+         * to 0x6F90. */
+        for (uint32_t i = 0; i < 7; ++i)  m->mem[0x6C00 + i] = m->mem[0x20001C + i];
+        m->mem[0x6C07] = 0x00;
+        for (uint32_t i = 0; i < 12; ++i) m->mem[0x6C08 + i] = m->mem[0x200024 + i];
+        m->mem[0x6F90] = m->mem[0x200023];
+        /* Two bytes follow the flash card type (1 / 2 / 3 = 4 / 8 / 16 Mbit, 0x6C58):
+         * 0x6F92 repeats it, 0x6E86 = 2 + (4 << type) -- 0A / 12 / 22 on ten carts.
+         * The console read 01 / 0A for the 4 Mbit test cart. (This hand-off used to
+         * leave 0x6F92 = 03 for every cart, read off a BIOS that had run 700 frames.) */
+        {
+            const uint8_t type = m->flash_size_code(0);
+            m->mem[0x6F92] = type;
+            m->mem[0x6E86] = type ? uint8_t(2u + (4u << type)) : 0x00;
+        }
+        static const struct { uint32_t addr; uint32_t len; const char* bytes; } kEntrySysPage[] = {
+            {0x6C18u, 4u, "\xC1\x01\x58\x02"},
+            {0x6C24u, 2u, "\x0A\xDC"},
+            {0x6C55u, 1u, "\x01"},
+            {0x6C7Au, 4u, "\xA5\xA5\xA5\x5A"},
+            {0x6D80u, 1u, "\x03"},
+            {0x6DA0u, 2u, "\x01\x01"},
+            {0x6DA4u, 1u, "\xFC"},
+            {0x6DC6u, 32u, "\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x0F\xDD\x0D\xBB\x0B\x99\x09\x77\x07\x44\x04\x33\x03"},
+            {0x6DE8u, 14u, "\xFF\x0F\xDD\x0D\xBB\x0B\x99\x09\x77\x07\x44\x04\x33\x03"},
+            {0x6DF8u, 14u, "\xFF\x0F\xDD\x0D\xBB\x0B\x99\x09\x77\x07\x44\x04\x33\x03"},
+            {0x6E08u, 14u, "\xFF\x0F\xDD\x0D\xBB\x0B\x99\x09\x77\x07\x44\x04\x33\x03"},
+            {0x6E18u, 14u, "\xFF\x0F\xDD\x0D\xBB\x0B\x99\x09\x77\x07\x44\x04\x33\x03"},
+            {0x6E28u, 14u, "\xFF\x0F\xDD\x0D\xBB\x0B\x99\x09\x77\x07\x44\x04\x33\x03"},
+            {0x6E38u, 14u, "\xFF\x0F\xDD\x0D\xBB\x0B\x99\x09\x77\x07\x44\x04\x33\x03"},
+            {0x6E48u, 14u, "\xFF\x0F\xDD\x0D\xBB\x0B\x99\x09\x77\x07\x44\x04\x33\x03"},
+            {0x6E85u, 1u, "\x01"},
+            {0x6E87u, 1u, "\x01"},
+            {0x6E95u, 2u, "\x50\x4E"},
+            {0x6F84u, 1u, "\x40"},
+            {0x6F86u, 1u, "\x00"},
+        };
+        for (const auto& r : kEntrySysPage)
+            for (uint32_t i = 0; i < r.len; ++i)
+                m->mem[r.addr + i] = uint8_t(r.bytes[i]);
+        /* Same console read, I/O and K2GE: 0xB2 = 01, 0xBC = FC (not FE); the K1GE level
+         * tables 0x8102-0x810B; 0x87F4 = 80.
+         * ⛔ NOT the window size 0x8004/0x8005, although the console read 00 there
+         * and the real BIOS leaves 00: with WSI.V = 0, Vint (INT-451) fires on line 1 and
+         * a VBlank request is already pending when the cart reads 0x71 (5C), where the
+         * console showed none (77, request bit clear) at raster line 47. One of the two
+         * readings is not what it seems; until a console test settles it, FF stays. */
+        m->mem[0x0000B2] = 0x01;
+        m->mem[0x0000BC] = 0xFC;
+        {
+            static const uint8_t kLevels[10] = {0x04, 0x07, 0x00, 0x07, 0x07, 0x00, 0x00, 0x07, 0x07, 0x07};
+            for (uint32_t i = 0; i < 10; ++i) m->mem[0x008102 + i] = kLevels[i];
+        }
+        m->mem[0x0087F4] = 0x80;
+        /* SR at entry = F840: the BIOS's last compare leaves Z set (console and real BIOS
+         * agree; this hand-off left F800). */
+        m->cpu.flags = uint8_t(m->cpu.flags | 0x40);
+
         /* ⚡ THE SAVE. What the BIOS learnt about the cartridge at power-on.
          *
          * A game does not talk to the flash chip: it calls the BIOS (`swi 1` with
@@ -431,15 +522,55 @@ static void advance_raster(ngpc::Machine& m, uint16_t cycles) {
          * accumulator never saw, so the phase also DRIFTED a full line every
          * few frames. The pin belongs to the K2GE: it pulses on the K2GE's own
          * line, not on a copy of it. */
-        if (m.scanline == kScanlinesPerFrame - 1 || m.scanline <= kVisibleScanlines - 2)
+        /* ⛔ ONLY WHEN HI.E (0x8000 bit 6) IS SET. K1GETechRef 3-4-4; K2GETechRef calls
+         * the bit reserved, and a colour console settled it on 2026-12-06: two builds
+         * of one ROM differing by a single byte loaded into 0x8000 (0x80 vs 0xC0), and
+         * only the 0xC0 one runs its HBlank-clocked Timer0 multiplexer -- the 0x80 one
+         * shows the eight initial sprites and nothing else, where this core showed all
+         * thirty-two. Gated at PRODUCTION: a pulse already made stays pending, and the
+         * BIOS (and the hand-off) leave 0xC0 here, so a game that never writes the
+         * register keeps its H-INT. Read from mem, like a pin: no bus side effects. */
+        if ((m.mem[kK2geControlAddress] & 0x40)
+            && (m.scanline == kScanlinesPerFrame - 1 || m.scanline <= kVisibleScanlines - 2))
             ++m.ti0_pending_pulses;
 
-        if (!was_vblank && m.in_vblank()) {          // the visible->VBlank edge
-            if (m.read8(kK2geControlAddress) & 0x80) // the source-enable gate
-                m.irq_pending |= 1u << kIrqVectorIndexVBlank;
+        (void)was_vblank;
+        /* ⚖️ Vint FOLLOWS THE WINDOW (INT-451). K2GETechRef: it is generated after the
+         * line WBA.V + WSI.V is drawn (after WBA.V if WSI.V = 0) -- i.e. at the start of
+         * line WBA.V + WSI.V + 1, capped at 152, where the blanking starts anyway. The
+         * console agrees on both points measured (hw_test_conformite, 2026-12-15): a
+         * window of 80 lines enters the VBlank handler on line 83, the full screen on
+         * 154 -- 71 lines apart, which only this form gives. The core raised it at 152
+         * whatever the window. BLNK (0x8010) still turns on at 152: only the interrupt
+         * moves. */
+        if (m.scanline == 0) m.vint_done = 0;
+        if (!m.vint_done) {
+            uint32_t vint_line = uint32_t(m.mem[0x8003]) + uint32_t(m.mem[0x8005]) + 1u;
+            if (vint_line > kVisibleScanlines) vint_line = kVisibleScanlines;
+            if (m.scanline == vint_line) {
+                m.vint_done = 1;
+                if (m.read8(kK2geControlAddress) & 0x80)   // the source-enable gate
+                    m.irq_pending |= 1u << kIrqVectorIndexVBlank;
+            }
         }
-        /* The raster registers the game polls. */
-        m.mem[kK2geRasterAddress] = uint8_t(m.scanline);
+        /* The raster registers the game polls.
+         *
+         * ⚖️ RAS.V READS THE LINE BEING PREPARED, ONE AHEAD OF THE LINE ON SCREEN
+         * (INT-454, 2026-12-16). Three independent observations, one offset:
+         *  - hw_test_io_readback v3 on a console: a VBlank handler reading RAS.V first
+         *    read 154 / 83 / 3 / 4 / 123 / 154 / 43 over seven window settings; this
+         *    core read one less in all seven;
+         *  - a homebrew developer's H-INT scroll split (Timer0 on TI0): `RAS_Y == 8` on
+         *    the console AND in NeoPop, `== 7` here, for the same picture;
+         *  - Infinity Cure's title: the one-line blue streak at the top, noted "to be
+         *    confirmed on console" (K2GE-208), is gone.
+         * Events keep their time (Vint, H-INT, the line latch below); only the NUMBER
+         * the CPU reads moves. The K2GE composes line N+1 in its line buffer while
+         * line N is shown -- the counter names the line it is composing. Modulo the
+         * frame: during line 198 it reads 0, and its maximum is still 198 (the
+         * hw_calibration count of 199 lines is unchanged). Internal users of the
+         * line (render, latches, tests on aux_state().scanline) keep m.scanline. */
+        m.mem[kK2geRasterAddress] = uint8_t((m.scanline + 1) % kScanlinesPerFrame);
         m.mem[kK2geStatusAddress] = m.in_vblank() ? 0x40 : 0x00;   // BLNK
 
         /* Freeze the display registers this line will be drawn with. A write made
@@ -453,22 +584,27 @@ static void advance_raster(ngpc::Machine& m, uint16_t cycles) {
  * the entry in the CPU's hardware vector table at 0xFFFF00; the LEVEL is what
  * the IFF mask is compared against. Highest level wins; ties go to the lower
  * vector index, which is the datasheet's own priority order. */
-static const unsigned kIrqSourceIndices[] = {
+/* ⛔ KEEP THIS LIST IN ASCENDING VECTOR ORDER. deliver_irq keeps the FIRST source it
+ * meets at the winning level, so this order IS the tie-break -- and Toshiba fixes it:
+ * "the smaller the vector value, the higher the priority" (TMP95C061 p21/p28, INT-004,
+ * conformite/, 2026-12-15). It used to list INT5 (Z80) before INT4 (VBlank) and INTAD
+ * before the serial pair. The static_assert below holds the order. */
+static constexpr unsigned kIrqSourceIndices[] = {
     ngpc::kIrqVectorIndexInt0,       /* the POWER button: it is what wakes the BIOS */
     /* The calendar chip's alarm. A source missing from THIS list can never be delivered
      * however correctly it is raised -- which is exactly why the alarm did nothing for
      * so long: the vector existed, the BIOS had a handler for it, and nobody looked. */
     ngpc::kIrqVectorIndexRtcAlarm,
-    ngpc::kIrqVectorIndexInt5,       /* the SOUND CPU interrupting the main one */
-    ngpc::kIrqVectorIndexVBlank,
+    ngpc::kIrqVectorIndexVBlank,     /* INT4, vector 0x2C */
+    ngpc::kIrqVectorIndexInt5,       /* the SOUND CPU interrupting the main one, 0x30 */
     ngpc::kIrqVectorIndexIntT0, ngpc::kIrqVectorIndexIntT0 + 1,
     ngpc::kIrqVectorIndexIntT0 + 2, ngpc::kIrqVectorIndexIntT0 + 3,
-    ngpc::kIrqVectorIndexIntAd,
     /* Serial channel 0 == the link cable. Absent from this list, INTTX0/INTRX0
      * could be raised correctly and still never reach the BIOS COM handlers -- the
      * same trap the RTC alarm sat in. Level-gated by INTES0 (0x77); a machine with
      * the link disabled never raises them, so this is inert until a cable is set up. */
     ngpc::kIrqVectorSerialReceive, ngpc::kIrqVectorSerialTransmit,
+    ngpc::kIrqVectorIndexIntAd,      /* 0x70: after the serial pair (0x60/0x64) */
     /* Micro-DMA transfer-end (INTTC0..3): a channel raises these when its DMAC hits 0,
      * and a game re-arms the channel (and, for Ogre Battle, resets the scroll split) from
      * the completion ISR. micro_dma_service never matches a channel on THESE vectors, so
@@ -476,6 +612,13 @@ static const unsigned kIrqSourceIndices[] = {
     ngpc::kIrqVectorIndexIntTc0,     ngpc::kIrqVectorIndexIntTc0 + 1,
     ngpc::kIrqVectorIndexIntTc0 + 2, ngpc::kIrqVectorIndexIntTc0 + 3,
 };
+static constexpr bool irq_sources_ascending() {
+    for (std::size_t i = 1; i < sizeof(kIrqSourceIndices) / sizeof(kIrqSourceIndices[0]); ++i)
+        if (kIrqSourceIndices[i] <= kIrqSourceIndices[i - 1]) return false;
+    return true;
+}
+static_assert(irq_sources_ascending(),
+              "kIrqSourceIndices must stay in ascending vector order: it IS the tie-break (INT-004)");
 
 /* The level a source is delivered at. VBlank is fixed; everything else reads its
  * PROGRAMMED level out of an INTxx nibble, and a level of 0 means software has
@@ -484,7 +627,9 @@ static uint8_t irq_level_of(const ngpc::Machine& m, unsigned index) {
     using namespace ngpc;
     IrqPriorityReg reg;
     if (!irq_priority_register(index, reg)) return 0;
-    const uint8_t raw = m.read8(reg.address);
+    /* mem[], NOT read8: the CPU reads the level fields back as 111 (MEM-803, console
+     * 16/12/2026) -- the level that counts is the one that was WRITTEN. */
+    const uint8_t raw = m.mem[reg.address];
     const uint8_t level = uint8_t((reg.high_nibble ? (raw >> 4) : raw) & 0x07);
     /* TMP95C061 SFR table (p.184): the three level bits encode 1..6, and **BOTH 000
      * AND 111 mean "Prohibit interrupt request"**. Treating 7 as a level -- which
@@ -492,6 +637,14 @@ static uint8_t irq_level_of(const ngpc::Machine& m, unsigned index) {
     if (level == 0 || level == 7) return 0;
     return level;
 }
+
+/* INTNEST, the interrupt nesting counter: control register 3CH (CPU-914). Toshiba
+ * TMP95C061 p20-21: +1 on every accepted interrupt -- general, NMI, SWI, illegal
+ * instruction -- and -1 on RETI (INT-005/006/012). Until 2026-12-15 the C++ core
+ * never counted it at all and decoded it at 30H (the Python core counted it, at the
+ * same wrong code). Nothing in the BIOS reads it; a handler that does now sees the
+ * true depth. */
+static constexpr unsigned kCrIntnest = 0x3C;
 
 static bool deliver_irq(ngpc::Machine& m) {
     using namespace ngpc;
@@ -518,13 +671,24 @@ static bool deliver_irq(ngpc::Machine& m) {
      * and the BIOS powers the console off. Ten ROMs did exactly that.
      * See specs/MICRO_DMA.md. */
     bool dma_ran = false;
+    /* ⚖️ ...BUT IFF = 7 DOES. Toshiba serves micro-DMA as a level-6 request
+     * (DMA-102), so DI holds it -- and the console agrees: 0 transfers in 100 lines
+     * under DI, the latched request served ONCE at the EI (hw_test_conformite,
+     * 2026-12-15). The level-0 point above stands: the programmed level is not
+     * consulted, only the mask. */
     for (unsigned index : kIrqSourceIndices) {
+        if (m.cpu.iff_level >= 7) break;
         if (!(m.irq_pending & (uint64_t(1) << index))) continue;
         if (m.micro_dma_service(index)) {
             m.irq_pending &= ~(uint64_t(1) << index);   /* consumed -- the CPU is not disturbed */
             dma_ran = true;
         }
     }
+
+    /* A micro-DMA request RELEASES a HALT (INT-672, console 2026-12-15: a HALT
+     * entered on line 2 with timer-0 DMA armed woke on line 3, one transfer done).
+     * The CPU resumes after the HALT; no interrupt is delivered to it for this. */
+    if (dma_ran && m.cpu.halted) m.cpu.halted = 0;
 
     /* Le bus a servi le transfert : cette duree existe pour la machine entiere, pas
      * seulement pour le CPU. On l'avance comme l'entree en interruption juste apres. */
@@ -557,13 +721,12 @@ static bool deliver_irq(ngpc::Machine& m) {
                       | uint16_t((c.iff_level & 0x07) << 12)
                       | uint16_t(1u << 15);                          // SYSM
 
-    c.regs[NGPC_XSP] -= 2;
-    store(m, nullptr, c.regs[NGPC_XSP], sr, 2);
-    c.regs[NGPC_XSP] -= 4;
-    store(m, nullptr, c.regs[NGPC_XSP], c.pc, 4);
+    push_frame(m, nullptr, ngpc::full_pc(c, c.pc), sr);   // SR at (XSP), PC at (XSP+2): INT-601; 32-bit PC (CPU-213)
 
     c.iff_level = uint8_t(best_level + 1 > 7 ? 7 : best_level + 1);
-    c.pc = m.read32(kIrqVectorTableBase + 4u * best_index);
+    c.cregs[kCrIntnest] = (c.cregs[kCrIntnest] + 1u) & 0xFFFFu;   // INT-005 step (4)
+    c.halted = 0;                      // an accepted interrupt releases a HALT (CPU-708)
+    ngpc::load_pc32(c, m.read32(kIrqVectorTableBase + 4u * best_index));
     m.irq_pending &= ~(uint64_t(1) << best_index);
     /* Log the delivery with its raster position. An interrupt is half of every raster
      * effect -- seeing the register writes without the IRQ that triggered them shows
@@ -585,12 +748,28 @@ static void deliver_nmi(ngpc::Machine& m) {
                       | uint16_t(1u << 11)
                       | uint16_t((c.iff_level & 0x07) << 12)
                       | uint16_t(1u << 15);
-    c.regs[NGPC_XSP] -= 2;
-    store(m, nullptr, c.regs[NGPC_XSP], sr, 2);
-    c.regs[NGPC_XSP] -= 4;
-    store(m, nullptr, c.regs[NGPC_XSP], c.pc, 4);
+    push_frame(m, nullptr, ngpc::full_pc(c, c.pc), sr);   // SR at (XSP), PC at (XSP+2): INT-601; 32-bit PC (CPU-213)
     c.iff_level = 7;                                    // NMI runs at the top priority
-    c.pc = m.read32(kIrqVectorTableBase + 4u * 8u);     // idx 8 = 0xFFFF20 -> 0xFF1898
+    c.cregs[kCrIntnest] = (c.cregs[kCrIntnest] + 1u) & 0xFFFFu;   // INT-005 step (4)
+    c.halted = 0;                                       // releases a HALT (CPU-708)
+    ngpc::load_pc32(c, m.read32(kIrqVectorTableBase + 4u * 8u));     // idx 8 = 0xFFFF20 -> 0xFF1898
+}
+
+/* INTWD: the watchdog's non-maskable interrupt, vector 9 (0xFFFF24). Same frame
+ * and same entry as the power NMI above. */
+static void deliver_intwd(ngpc::Machine& m) {
+    using namespace ngpc;
+    ngpc_cpu_t& c = m.cpu;
+    const uint16_t sr = uint16_t(c.flags)
+                      | uint16_t((c.rfp & 0x03) << 8)
+                      | uint16_t(1u << 11)
+                      | uint16_t((c.iff_level & 0x07) << 12)
+                      | uint16_t(1u << 15);
+    push_frame(m, nullptr, ngpc::full_pc(c, c.pc), sr);   // SR at (XSP), PC at (XSP+2): INT-601; 32-bit PC (CPU-213)
+    c.iff_level = 7;
+    c.cregs[kCrIntnest] = (c.cregs[kCrIntnest] + 1u) & 0xFFFFu;
+    c.halted = 0;
+    ngpc::load_pc32(c, m.read32(kIrqVectorTableBase + 4u * 9u));     // idx 9 = 0xFFFF24
 }
 
 /* The watchdog just crossed its period. Count it wherever it happened -- the
@@ -599,12 +778,107 @@ static void deliver_nmi(ngpc::Machine& m) {
  * for a caller that asked for a gate; by default this is a diagnostic and the
  * ROM keeps running, because that is what the console does. */
 static bool note_watchdog(ngpc::Machine& m, ngpc_summary_t& s, uint32_t pc) {
-    m.note_violation(NGPC_HW_WATCHDOG, pc, ngpc::kWatchdogTimeoutCycles);
-    if (!(m.hw_guard_stop & NGPC_HW_WATCHDOG)) return false;
-    s.stop_status = NGPC_WATCHDOG_RESET;
-    s.stop_pc     = pc;
-    s.stop_opcode = m.read8(pc);
-    return true;
+    m.note_violation(NGPC_HW_WATCHDOG, pc, m.watchdog_period());
+    if (m.hw_guard_stop & NGPC_HW_WATCHDOG) {
+        s.stop_status = NGPC_WATCHDOG_RESET;
+        s.stop_pc     = pc;
+        s.stop_opcode = m.read8(pc);
+        return true;
+    }
+    /* ⚖️ AND THE BITE IS DELIVERED (15/12, console, ROM hw_test_conformite test B):
+     * WDMOD<RESCR> (bit 1) = 0 -- what the BIOS leaves -- routes the overflow to
+     * INTWD, non-maskable, vector 9. The retail handler (0xFF2D98) switches the
+     * console off, the HLE one too. RESCR = 1 would reset the CPU instead; no
+     * cartridge sets it, and the core does not model that reset. */
+    if (!(m.mem[0x00006E] & 0x02)) deliver_intwd(m);
+    return false;
+}
+
+/* THE COST OF ACCEPTING AN INTERRUPT, after deliver_irq()/deliver_nmi() succeeded:
+ * the 18 documented states, the bus-queue bookkeeping, and every peripheral clock
+ * run through them. ONE function for the two delivery sites -- between two
+ * instructions, and out of a HALT. The HALT site used to charge nothing at all
+ * (TIMING-614, conformite/, 2026-12-15): a woken handler started 36 cycles early.
+ * Returns true when the watchdog gate asks the batch to stop. */
+static bool account_irq_entry(ngpc::Machine& m, ngpc_summary_t& s, uint32_t pc_before) {
+    const uint32_t irq_cost = m.base_scale *
+        (m.irq_entry_cycles ? m.irq_entry_cycles : uint32_t(kIrqDeliveryCycles));
+    /* ⚡ UNE INTERRUPTION VIDE LA FILE D'INSTRUCTIONS. Le PC part au vecteur :
+     * les quatre octets deja lus ne servent plus, et l'avance que l'unite de bus
+     * avait prise est perdue. La garder decale le timing APRES chaque ISR, et un
+     * split raster ne vit que de ca -- il ne demande pas « plus vite », il demande
+     * de tomber au bon endroit. */
+    {
+        const int32_t keep = int32_t(m.irq_flush_keep);
+        if (m.biu_debt < -keep) m.biu_debt = -keep;
+    }
+    /* ⛔ ET LA MEME CHOSE POUR LE MODELE EN OCTETS. Le commentaire ci-dessus dit
+     * « une interruption vide la file » ; il ne le faisait que pour le credit en
+     * cycles. Un modele qui contredit le mecanisme que son propre commentaire
+     * decrit est faux, quel que soit ce que ca donne sur le corpus. */
+    if (m.irq_transparent_queue && m.irq_save_depth < 8) {
+        m.irq_q_save[m.irq_save_depth] = m.q_sixteenths;
+        m.irq_debt_save[m.irq_save_depth] = m.biu_debt;
+        m.bs_save[m.irq_save_depth][0] = m.bs_q;
+        m.bs_save[m.irq_save_depth][1] = m.bs_inf_left;
+        m.bs_save[m.irq_save_depth][2] = m.bs_inf_bytes;
+        m.bs_fa_save[m.irq_save_depth] = m.bs_fa;
+        ++m.irq_save_depth;
+    }
+    m.bus_flush();
+    if (m.bus_sim) {
+        /* L'acceptation remplit la file a l'adresse du vecteur, comme le fait un
+         * branchement pris : ses derniers cycles prelisent la cible (ROM v18). */
+        m.bs_fa = m.cpu.pc & ngpc::kAddrMask;
+        int32_t pre = Machine::kBusIrqPrefill;
+        m.bus_prefetch(pre);
+    }
+    m.q_sixteenths = m.irq_queue_keep_q16;
+    m.fetch_bytes = 0;
+    m.fetch_bc16 = 0;
+    /* ⛔ ET LES EMPILEMENTS DE L'ENTREE NE SE FACTURENT PAS DEUX FOIS. Les quatre
+     * valeurs de Toshiba pour l'acceptation d'une interruption -- 28 / 24 / 22 /
+     * 18 etats -- sont indexees sur LA LARGEUR DE BUS DE LA ZONE DE PILE. Elles
+     * contiennent donc deja le prix des ecritures de PC et SR. `deliver_irq` passe
+     * par `store`, qui accumule `data_access_cycles` ; laisser cette accumulation
+     * la ferait payer une seconde fois, sur le dos de l'instruction suivante.
+     * Mesure : la ROM v8 (WORK1) est passee de -1,8 % a -6,4 % le jour ou le cout
+     * d'acces a ete arme, alors que l'entree elle-meme est deja au MINIMUM des
+     * quatre valeurs documentees et ne peut pas descendre. */
+    m.data_wait_cycles = 0;
+    /* ⛔⛔ ET `access_wait` -- C'ETAIT LE BUG, ET IL ETAIT VISIBLE A L'INSTRUCTION.
+     * `access_wait` est remis a zero a la FIN d'un pas d'instruction ; la
+     * livraison d'interruption se fait APRES. Or `deliver_irq` LIT LE VECTEUR,
+     * quatre octets en BIOS, soit deux mots a `bios_wait` = **16 cycles** qui
+     * s'accumulaient alors dans un `access_wait` que plus personne ne remettait a
+     * zero -- et qui retombaient sur la PREMIERE instruction du gestionnaire.
+     *
+     * ⚡ MESURE : les deux `push` du stub d'aiguillage du BIOS,
+     *     FF22A5  push (0x6FD6)   cy=40   access_wait=32   stall=16
+     *     FF22A9  push (0x6FD4)   cy=24   access_wait=16   stall=0
+     * instructions IDENTIQUES a l'adresse pres, memes acces, et deux charges
+     * `bios_wait` chacune (compteur `ngpc_dbg_bios_charges`). Les 16 de plus de
+     * la premiere ne venaient donc pas d'elle : ils venaient de l'entree.
+     *
+     * Et comme les empilements ci-dessous, ce trafic est deja dans les 18 etats
+     * documentes de l'acceptation : le facturer, c'est le compter deux fois. */
+    m.access_wait = 0;
+    s.total_cycles += irq_cost;
+    m.total_cycles += irq_cost;
+    /* The cycles of an interrupt entry are cycles LIKE ANY OTHERS:
+     * every peripheral clock runs through them. Only the raster used
+     * to -- so each delivery slid the timers' (and the APU's, and the
+     * Z80's) clock that far against the raster. At 10-15 deliveries a
+     * frame that swept a whole 515-cycle line every few frames, and
+     * Metal Slug's raster split beat up and down one line with it. */
+    advance_raster(m, irq_cost);
+    m.adc_tick(irq_cost);
+    m.rtc_step(irq_cost);
+    m.timer_tick(irq_cost);
+    m.serial_tick(irq_cost);
+    z80_tick(m, irq_cost);
+    m.apu.tick(irq_cost);
+    return m.watchdog_tick(irq_cost) && note_watchdog(m, s, pc_before);
 }
 
 NGPC_API int ngpc_run(ngpc_t* h, uint32_t max_instrs,
@@ -628,7 +902,9 @@ NGPC_API int ngpc_run(ngpc_t* h, uint32_t max_instrs,
          * dropping its batch size to 1, which under a native core would mean one
          * FFI crossing per instruction (~292 ns) and would erase the speedup.
          * See CPP_CORE_PORT.md §4 hazard 7. */
-        if (!m->breakpoints.empty()) {
+        /* A resumed LDIR slice (CPU-508) is the same instruction still running, not a
+         * new arrival at its address: a breakpoint there fires once, not per slice. */
+        if (!m->breakpoints.empty() && m->block_resume_pc != m->cpu.pc) {
             bool hit = false;
             for (uint32_t bp : m->breakpoints) if (bp == m->cpu.pc) { hit = true; break; }
             if (hit && (i > 0 || m->break_on_first)) {
@@ -645,6 +921,7 @@ NGPC_API int ngpc_run(ngpc_t* h, uint32_t max_instrs,
         if (m->coverage_on) m->note_exec(pc_before);
         const uint32_t sp_before = m->callstack_on ? m->cpu.regs[7] : 0u;
         m->fetch_window = pc_before;   // fetch bytes read in read8() get the cheap cart cost
+        m->bs_active = m->bus_sim; m->bs_d = 0; m->bs_last = 0xFFFFFFFFu;
         const uint8_t st = ngpc::step(*m, rec);
         if (m->callstack_on) m->note_control_flow(pc_before, sp_before);
 
@@ -697,18 +974,29 @@ NGPC_API int ngpc_run(ngpc_t* h, uint32_t max_instrs,
              * ROMs sit on a HALT for their whole boot. A core that stops here is
              * reporting a hang that does not exist.
              *
-             * So idle the machine forward a scanline at a time, ticking the raster
-             * and the converter, until something is delivered. If a whole frame
-             * goes by with nothing -- every source masked, or none enabled -- the
-             * halt IS terminal and we say so honestly. PC still points AT the
-             * halt, so the machine re-parks if the handler returns. */
+             * So idle the machine forward until something is delivered. If a whole
+             * frame goes by with nothing -- every source masked, or none enabled --
+             * the halt IS terminal and we say so honestly.
+             *
+             * ⛔ 2026-12-15 (CPU-708, TIMING-614, conformite/). PC now points PAST the
+             * halt and `cpu.halted` holds the park across calls: the woken handler's
+             * RETI resumes at the next instruction, as Toshiba says, instead of
+             * re-parking. And the three costs this path used to skip are paid:
+             *   - the HALT's own 6 states, once, when it executes;
+             *   - the interrupt entry (account_irq_entry, the same as between two
+             *     instructions -- two sites that deliver one interrupt deliver it alike);
+             *   - the idle is advanced in steps of at most kHaltIdleStep cycles, never
+             *     across a line boundary, instead of whole 515-cycle lines: a wake-up
+             *     was served up to a line late, a timer wake-up still is up to one step. */
+            const uint32_t halt_pc = (m->cpu.pc - 1u) & kAddrMask;   // HALT is 1 byte
+            const bool just_halted = rec->cycles != 0;               // not a re-entry
 
             /* ⚡ THE BIOS -> CARTRIDGE HAND-OFF. On silicon the console powers into an
              * idle HALT inside the BIOS and waits for the POWER-button NMI to run its
-             * boot handler. A halt with PC in BIOS space (>= 0xFF0000) IS that idle --
-             * a game halts in cart space -- so the FIRST time we see it we press POWER
-             * on the player's behalf, which kicks the BIOS into playing its intro and
-             * running down to its final pre-boot idle at 0xFF1127.
+             * boot handler. A halt in BIOS space (>= 0xFF0000) IS that idle -- a game
+             * halts in cart space -- so the FIRST time we see it we press POWER on the
+             * player's behalf, which kicks the BIOS into playing its intro and running
+             * down to its final pre-boot idle at 0xFF1127.
              *
              * ⛔ FIRE EXACTLY ONCE (`== 0`, not `< 8`). A REPEATED press re-enters the
              * boot handler every ~30 frames, which resets the BIOS's own frame counter
@@ -717,41 +1005,59 @@ NGPC_API int ngpc_run(ngpc_t* h, uint32_t max_instrs,
              * its target, and the BIOS settles at 0xFF1127. The shell completes the final
              * step from there (PlayPage._bios_handoff_assist), because our BIOS's own
              * 0xFF1898 boot handler does not carry the last jump to the cart. */
-            if (pc_before >= 0xFF0000 && m->power_nmi_count == 0) {
+            if (halt_pc >= 0xFF0000 && m->power_nmi_count == 0) {
                 ++m->power_nmi_count;                  // press POWER once
                 deliver_nmi(*m);
                 ++s.executed;
                 continue;                              // resume inside the boot handler
             }
 
+            /* The fetch bookkeeping of the HALT itself, which the normal path settles at
+             * the end of an instruction: left alone, it was billed to whatever ran next. */
+            m->cycles_already_measured = false;
+            m->block_transfer_ran = false;
+            m->access_wait = 0;
+            m->access_wait_q4 = 0;
+            m->data_wait_cycles = 0;
+            m->fetch_bytes = 0;
+            m->fetch_bc16 = 0;
+            m->fetch_window = 0xFFFFFFFFu;
+
             bool woke = false, wd_stop = false, ser_stop = false;
-            for (unsigned line = 0; line <= kScanlinesPerFrame; ++line) {
-                advance_raster(*m, kCyclesPerScanline);
-                m->adc_tick(kCyclesPerScanline);
-                m->rtc_step(kCyclesPerScanline);
-                m->timer_tick(kCyclesPerScanline);
-                m->serial_tick(kCyclesPerScanline);
-                z80_tick(*m, kCyclesPerScanline);
-                m->apu.tick(kCyclesPerScanline);
-                s.total_cycles += kCyclesPerScanline;
-                m->total_cycles += kCyclesPerScanline;
+            uint32_t budget = uint32_t(kScanlinesPerFrame + 1) * kCyclesPerScanline;
+            uint32_t owed = just_halted ? 6u * m->base_scale : 0u;   // the HALT's 6 states
+            while (budget) {
+                uint32_t step_cy;
+                if (owed) {
+                    step_cy = owed; owed = 0;
+                } else {
+                    const uint32_t line_left = kCyclesPerScanline - m->cycle_residue;
+                    step_cy = line_left ? line_left : kCyclesPerScanline;
+                    if (step_cy > kHaltIdleStep) step_cy = kHaltIdleStep;
+                }
+                if (step_cy > budget) step_cy = budget;
+                budget -= step_cy;
+                advance_raster(*m, uint16_t(step_cy));
+                m->adc_tick(step_cy);
+                m->rtc_step(step_cy);
+                m->timer_tick(step_cy);
+                m->serial_tick(step_cy);
+                z80_tick(*m, step_cy);
+                m->apu.tick(step_cy);
+                s.total_cycles += step_cy;
+                m->total_cycles += step_cy;
                 /* A HALT with the watchdog armed and no interrupt to refresh it is
                  * the classic starve: report it, and keep idling unless gated. */
-                if (m->watchdog_tick(kCyclesPerScanline)
-                    && note_watchdog(*m, s, pc_before)) { wd_stop = true; break; }
+                if (m->watchdog_tick(step_cy)
+                    && note_watchdog(*m, s, halt_pc)) { wd_stop = true; break; }
                 if (m->irq_pending && deliver_irq(*m)) {
                     ++s.irq_deliveries;
-                    /* Les memes gardes que l'autre point de livraison : le trafic de
-                     * l'entree est deja dans les 18 etats documentes, et le laisser
-                     * s'accumuler le ferait payer par la premiere instruction du
-                     * gestionnaire. ⛔ Ce site-la n'en avait AUCUNE -- deux chemins qui
-                     * livrent la meme interruption doivent la livrer pareil. */
-                    m->access_wait = 0;
-                    m->data_wait_cycles = 0;
-                    m->biu_debt = 0;
                     woke = true;
+                    if (account_irq_entry(*m, s, halt_pc)) wd_stop = true;
                     break;
                 }
+                /* released by a micro-DMA request, with no CPU interrupt (INT-672) */
+                if (!m->cpu.halted) { woke = true; break; }
                 /* A byte can finish shifting out while the CPU is parked on a
                  * HALT, and its own INTTX0 may be masked -- so waiting for the
                  * wake-up would hold the relay for the rest of the frame. Tested
@@ -762,13 +1068,13 @@ NGPC_API int ngpc_run(ngpc_t* h, uint32_t max_instrs,
             if (wd_stop) break;
             if (ser_stop) {
                 s.stop_status = NGPC_SERIAL_EVENT;
-                s.stop_pc     = pc_before;   /* still parked ON the halt */
+                s.stop_pc     = halt_pc;     /* still parked ON the halt */
                 break;
             }
             if (!woke) {
                 s.stop_status = NGPC_HALTED;
-                s.stop_pc     = pc_before;
-                s.stop_opcode = m->read8(pc_before);
+                s.stop_pc     = halt_pc;
+                s.stop_opcode = 0x05;
                 break;
             }
             ++s.executed;
@@ -786,6 +1092,25 @@ NGPC_API int ngpc_run(ngpc_t* h, uint32_t max_instrs,
 
         ++s.executed;
         if (want_record) ++s.emitted;
+
+        /* ⚡ CPU-508: A RESUMED LDIR SLICE IS BILLED RAW -- `ldir_cost` per iteration
+         * (+2 on the last one), already in cycles. It fetched nothing new, and the
+         * block keeps the queue empty, so none of the bus models below applies. */
+        if (m->block_slice_resumed) {
+            m->block_slice_resumed = false;
+            m->access_wait = 0;
+            m->access_wait_q4 = 0;
+            m->data_wait_cycles = 0;
+            m->bs_d = 0;
+            m->bs_active = false;
+            if (m->block_drains_queue) {
+                if (m->bus_sim) m->bus_flush();
+                m->q_sixteenths = 0;
+                m->biu_debt = 0;
+            }
+            goto settled;
+        }
+        {
 
         /* WHERE AN INSTRUCTION'S COST IS FINALLY SETTLED: its own cycles, scaled, plus
          * whatever the bus made it wait -- `access_wait`, accumulated in read8().
@@ -805,7 +1130,7 @@ NGPC_API int ngpc_run(ngpc_t* h, uint32_t max_instrs,
          * The else branch is the pre-2026-08-21 behaviour, kept because
          * `NGPCRAFT_TIMING=legacy` and `cart_wait=0` (a fresh Machine) both need it. */
         /* Le PC n'est pas tombe en sequence : le transfert de controle a ete PRIS. */
-        const bool branch_taken =
+        const bool branch_taken = !m->block_slice_paused &&   /* a paused LDIR is not a jump */
             m->cpu.pc != ((pc_before + rec->raw_len) & ngpc::kAddrMask);
         if (m->access_wait_q4) {
             /* Quarts -> cycles entiers, la retenue passant a l'instruction suivante :
@@ -815,6 +1140,27 @@ NGPC_API int ngpc_run(ngpc_t* h, uint32_t max_instrs,
             m->fetch_wait_carry = total % 4u;
             m->access_wait_q4 = 0;
         }
+        m->bs_active = false;
+        if (m->bus_sim) {
+            /* ===== LE BUS A L'EVENEMENT. Voir `bus_sim` dans machine.hpp. ===== */
+            int32_t e = int32_t(rec->cycles) *
+                (m->cycles_already_measured ? 1 : int32_t(m->base_scale));
+            if (!m->cycles_already_measured && m->prefix_ext_states && rec->raw_len &&
+                (rec->raw[0] == 0xC7 || rec->raw[0] == 0xD7 || rec->raw[0] == 0xE7))
+                e += int32_t(m->prefix_ext_states * m->base_scale);
+            const int32_t d = m->cycles_already_measured ? 0 : int32_t(m->bs_d);
+            m->dbg_q_in = m->bs_q * 100 + m->bs_inf_left; m->dbg_q_bytes = uint32_t(e); m->dbg_aw = uint32_t(d);
+            /* ⚡ Un JP/CALL inconditionnel (1A..1D) redirige le bus MEME vers
+             * l'instruction suivante : mesure console, jp #24 vers la suivante = 20 cy. */
+            const bool jump_op = rec->raw_len &&
+                (rec->raw[0] == 0x1A || rec->raw[0] == 0x1B || rec->raw[0] == 0x1C || rec->raw[0] == 0x1D);
+            const int32_t T = m->bus_settle(pc_before, int32_t(rec->raw_len), e, d,
+                                            branch_taken || jump_op, m->cpu.pc);
+            m->dbg_stall = uint32_t(T);
+            if (m->block_drains_queue && m->block_transfer_ran) m->bus_flush();
+            m->bs_d = 0;
+            rec->cycles = uint16_t(T);
+        } else
         if (m->fetch_pipelined && m->queue_bytes && m->fetch_wait_byte_q16) {
             /* ===== LA FILE, EN OCTETS. Voir `queue_bytes` dans machine.hpp. =====
              * Trois pas, et aucun parametre libre : ce qui manque cale le processeur,
@@ -954,10 +1300,22 @@ NGPC_API int ngpc_run(ngpc_t* h, uint32_t max_instrs,
             --m->irq_save_depth;
             m->q_sixteenths = m->irq_q_save[m->irq_save_depth];
             m->biu_debt = m->irq_debt_save[m->irq_save_depth];
+            m->bs_q = m->bs_save[m->irq_save_depth][0];
+            m->bs_inf_left = m->bs_save[m->irq_save_depth][1];
+            m->bs_inf_bytes = m->bs_save[m->irq_save_depth][2];
+            m->bs_fa = m->bs_fa_save[m->irq_save_depth];
         }
 
+        }
+settled:
+        /* A paused LDIR slice is not a retired instruction: it does not spend the
+         * caller's instruction budget (run(1) still runs a whole LDIR, unless an
+         * interrupt is taken between two slices -- then the handler runs, as on
+         * the console). */
+        const bool slice_not_counted = m->block_slice_paused;
         m->cycles_already_measured = false;
         m->block_transfer_ran = false;
+        m->block_slice_paused = false;
         m->access_wait = 0;
         m->fetch_bytes = 0;
         m->fetch_bc16 = 0;
@@ -987,73 +1345,7 @@ NGPC_API int ngpc_run(ngpc_t* h, uint32_t max_instrs,
              * unscaled would make an interrupt entry half price relative to the code
              * around it. Worth ~18 cycles on every received byte, which is squarely
              * inside the receive path's remaining shortfall. */
-            const uint32_t irq_cost = m->base_scale *
-                (m->irq_entry_cycles ? m->irq_entry_cycles : uint32_t(kIrqDeliveryCycles));
-            /* ⚡ UNE INTERRUPTION VIDE LA FILE D'INSTRUCTIONS. Le PC part au vecteur :
-             * les quatre octets deja lus ne servent plus, et l'avance que l'unite de bus
-             * avait prise est perdue. La garder decale le timing APRES chaque ISR, et un
-             * split raster ne vit que de ca -- il ne demande pas « plus vite », il demande
-             * de tomber au bon endroit. */
-            {
-                const int32_t keep = int32_t(m->irq_flush_keep);
-                if (m->biu_debt < -keep) m->biu_debt = -keep;
-            }
-            /* ⛔ ET LA MEME CHOSE POUR LE MODELE EN OCTETS. Le commentaire ci-dessus dit
-             * « une interruption vide la file » ; il ne le faisait que pour le credit en
-             * cycles. Un modele qui contredit le mecanisme que son propre commentaire
-             * decrit est faux, quel que soit ce que ca donne sur le corpus. */
-            if (m->irq_transparent_queue && m->irq_save_depth < 8) {
-                m->irq_q_save[m->irq_save_depth] = m->q_sixteenths;
-                m->irq_debt_save[m->irq_save_depth] = m->biu_debt;
-                ++m->irq_save_depth;
-            }
-            m->q_sixteenths = m->irq_queue_keep_q16;
-            m->fetch_bytes = 0;
-            m->fetch_bc16 = 0;
-            /* ⛔ ET LES EMPILEMENTS DE L'ENTREE NE SE FACTURENT PAS DEUX FOIS. Les quatre
-             * valeurs de Toshiba pour l'acceptation d'une interruption -- 28 / 24 / 22 /
-             * 18 etats -- sont indexees sur LA LARGEUR DE BUS DE LA ZONE DE PILE. Elles
-             * contiennent donc deja le prix des ecritures de PC et SR. `deliver_irq` passe
-             * par `store`, qui accumule `data_access_cycles` ; laisser cette accumulation
-             * la ferait payer une seconde fois, sur le dos de l'instruction suivante.
-             * Mesure : la ROM v8 (WORK1) est passee de -1,8 % a -6,4 % le jour ou le cout
-             * d'acces a ete arme, alors que l'entree elle-meme est deja au MINIMUM des
-             * quatre valeurs documentees et ne peut pas descendre. */
-            m->data_wait_cycles = 0;
-            /* ⛔⛔ ET `access_wait` -- C'ETAIT LE BUG, ET IL ETAIT VISIBLE A L'INSTRUCTION.
-             * `access_wait` est remis a zero a la FIN d'un pas d'instruction ; la
-             * livraison d'interruption se fait APRES. Or `deliver_irq` LIT LE VECTEUR,
-             * quatre octets en BIOS, soit deux mots a `bios_wait` = **16 cycles** qui
-             * s'accumulaient alors dans un `access_wait` que plus personne ne remettait a
-             * zero -- et qui retombaient sur la PREMIERE instruction du gestionnaire.
-             *
-             * ⚡ MESURE : les deux `push` du stub d'aiguillage du BIOS,
-             *     FF22A5  push (0x6FD6)   cy=40   access_wait=32   stall=16
-             *     FF22A9  push (0x6FD4)   cy=24   access_wait=16   stall=0
-             * instructions IDENTIQUES a l'adresse pres, memes acces, et deux charges
-             * `bios_wait` chacune (compteur `ngpc_dbg_bios_charges`). Les 16 de plus de
-             * la premiere ne venaient donc pas d'elle : ils venaient de l'entree.
-             *
-             * Et comme les empilements ci-dessous, ce trafic est deja dans les 18 etats
-             * documentes de l'acceptation : le facturer, c'est le compter deux fois. */
-            m->access_wait = 0;
-            s.total_cycles += irq_cost;
-            m->total_cycles += irq_cost;
-            /* The cycles of an interrupt entry are cycles LIKE ANY OTHERS:
-             * every peripheral clock runs through them. Only the raster used
-             * to -- so each delivery slid the timers' (and the APU's, and the
-             * Z80's) clock that far against the raster. At 10-15 deliveries a
-             * frame that swept a whole 515-cycle line every few frames, and
-             * Metal Slug's raster split beat up and down one line with it. */
-            advance_raster(*m, irq_cost);
-            m->adc_tick(irq_cost);
-            m->rtc_step(irq_cost);
-            m->timer_tick(irq_cost);
-            m->serial_tick(irq_cost);
-            z80_tick(*m, irq_cost);
-            m->apu.tick(irq_cost);
-            if (m->watchdog_tick(irq_cost)
-                && note_watchdog(*m, s, pc_before)) break;
+            if (account_irq_entry(*m, s, pc_before)) break;
         }
 
         /* ⚡ THE CABLE MOVED -- hand back so the host can relay it NOW.
@@ -1068,6 +1360,7 @@ NGPC_API int ngpc_run(ngpc_t* h, uint32_t max_instrs,
             s.stop_pc     = m->cpu.pc;
             break;
         }
+        if (slice_not_counted) { --i; --s.executed; }
     }
 
     s.scanline    = m->scanline;
@@ -1866,8 +2159,17 @@ NGPC_API void ngpc_set_timing_silicon(ngpc_t* h, uint32_t word_wait, uint32_t bi
      * coincident. C'est la double difference de la v20 (les memes ecritures refaites en
      * RAM) qui separe l'etranglement du cout propre de l'instruction.
      * Valeur : 10 equilibre les DEUX tirs (v3 VWR -0,9 %, v20 V8B +1,3 %) la ou 9 collait
-     * a la v3 (0,0 %) mais laissait la v20 a +3,9 %. */
-    m->vram_wait          = 10;
+     * a la v3 (0,0 %) mais laissait la v20 a +3,9 %.
+     *
+     * ⛔ 10 -> 4 LE 16/12/2026 : ce 10 etait calibre sur l'ancien modele a CREDIT, ou
+     * le recouvrement en absorbait l'essentiel (2,9 cy effectifs). Depuis (le defaut existait deja dans la DLL
+     * du modele a credit du 15/12 ; le bus a l'evenement le paie aussi en entier, `bs_d`) la v20 page 3 rendait 7,08 cy
+     * par acces (console 2,95) et la v3 VWR 422 (console 452). Balayage sous bus_sim :
+     * 3 -> v20 2,28 / VWR 454 ; **4 -> v20 2,99 / VWR 449** ; 10 -> 7,08 / 422.
+     * ⚖️ Et 4 est aussi l'attente mesuree d'une LECTURE VRAM en affichage actif
+     * (`vram_read_wait`, v23 +3,95) : un seul frein du K2GE, en lecture comme en
+     * ecriture. Registre : VIDEO-102. */
+    m->vram_wait          = 4;
     /* ⚡ K2GE ET SFR AU PRIX DE LA RAM (ROM v22 + v23, tir silicium du 03/11/2026).
      * Un acces au K2GE (registres) ou a la page SFR coute sur console exactement comme
      * un acces RAM ; un registre de controle n'est PAS freine comme la VRAM ; une
@@ -1977,7 +2279,12 @@ NGPC_API void ngpc_set_timing_silicon(ngpc_t* h, uint32_t word_wait, uint32_t bi
      * chiffre silicium ne bouge. Corpus 83 jeux : 80 identiques au bit, 3 deplaces d'UNE
      * trame d'animation (regardes a l'ecran, rien de degrade), 0 erreur. */
     m->block_drains_queue = true;
-    m->tx_irq_on_buffer_free = true;
+    /* ⚖️ SINGLE BUFFER, MEASURED (console 15/12, ROM hw_test_conformite, SIO-023):
+     * a second byte written straight after the first INTTX0 takes a whole frame
+     * PLUS the handler latency to raise the next INTTX0 (d2 = 4484..4504 against
+     * d1 = 3621..3665). A two-stage transmitter would give d2 = one frame, 3200.
+     * The two-stage model below stays available as a knob, but it is refuted. */
+    m->tx_irq_on_buffer_free = false;
     m->rx_single_charge   = true;
 
     /* ⛔ AND EVERY EXPERIMENTAL KNOB IS CLEARED, not left as it was found.
@@ -2013,8 +2320,22 @@ NGPC_API void ngpc_set_timing_silicon(ngpc_t* h, uint32_t word_wait, uint32_t bi
      * piece of that survives the round trip.
      *
      * ⇒ Unproven benefit does not buy a proven regression. Re-arm it when a shoot with
-     * a recorded md5 measures test 6, and finish tracing the state it needs. */
-    m->uart_runs_unplugged = false;
+     * a recorded md5 measures test 6, and finish tracing the state it needs.
+     *
+     * ⚖️ RE-ARMED 15/12: the console measured it with NO cable (ROM
+     * hw_test_conformite, md5 in its README): INTTX0 came 3621..3665 clocks after
+     * the SC0BUF write. The replay worry is gone too: libretro state v2 carries the
+     * whole ngpc_link_state_t, and the single-buffer transmitter keeps nothing
+     * outside it. */
+    m->uart_runs_unplugged = true;
+    /* ⚡ LE BUS A L'EVENEMENT (chantier BUS, 15/12) : voir `bus_sim` dans machine.hpp.
+     * Il remplace le credit (biu_debt) et ses forfaits : l'acces de donnee se paie au
+     * cycle de bus, le branchement pris par la redirection du bus, plus de supplement. */
+    m->bus_sim = true;
+    m->branch_taken_extra = 0;
+    m->prefix_ext_states = 1;
+    m->muldiv_catalogue = true;
+    m->bs_q = 0; m->bs_inf_left = 0; m->bs_inf_bytes = 0; m->bs_fa = 0;
 }
 
 NGPC_API void ngpc_set_byte_extra(ngpc_t* h, uint32_t pct) {
@@ -2502,7 +2823,11 @@ NGPC_API void ngpc_get_z80(ngpc_t* h, ngpc_z80_t* out) {
 
 NGPC_API void ngpc_set_cpu(ngpc_t* h, const ngpc_cpu_t* in) {
     if (!h || !in) return;
-    reinterpret_cast<Machine*>(h)->cpu = *in;
+    Machine* m = reinterpret_cast<Machine*>(h);
+    m->cpu = *in;
+    /* A host that writes a 32-bit PC (a debugger, a test) gets the CPU-213 split:
+     * the address in `pc`, bits 24-31 in `pc_hi`. A 24-bit PC leaves pc_hi as given. */
+    if (m->cpu.pc > kAddrMask) load_pc32(m->cpu, m->cpu.pc);
 }
 
 /* --- the rest of the machine, for savestates -------------------------------
@@ -2572,7 +2897,10 @@ NGPC_API void ngpc_get_aux_state(ngpc_t* h, ngpc_aux_state_t* out) {
     out->scanline           = m->scanline;
     out->frame_count        = m->frame_count;
     out->cycle_residue      = m->cycle_residue;
-    out->biu_debt           = uint32_t(m->biu_debt);
+    out->biu_debt           = m->bus_sim ? m->bus_pack() : uint32_t(m->biu_debt);
+    out->wd_vint            = (m->watchdog_cycles & 0x003FFFFFu)
+                            | (m->vint_done ? 0x40000000u : 0u)
+                            | (m->watchdog_enabled ? 0u : 0x80000000u);
 }
 
 NGPC_API int ngpc_set_aux_state(ngpc_t* h, const ngpc_aux_state_t* in) {
@@ -2663,10 +2991,20 @@ NGPC_API int ngpc_set_aux_state(ngpc_t* h, const ngpc_aux_state_t* in) {
     m->to3_half_periods   = in->to3_half_periods;
     m->ti0_pending_pulses = in->ti0_pending_pulses;
     m->irq_pending        = in->irq_pending;
+    m->block_resume_pc = 0xFFFFFFFFu;   /* CPU-508: no LDIR half way through */
     m->scanline           = in->scanline;
     m->frame_count        = in->frame_count;
     m->cycle_residue      = in->cycle_residue;
-    m->biu_debt           = int32_t(in->biu_debt);
+    if (m->bus_sim && (in->biu_debt & 0x80000000u)) {
+        m->biu_debt = 0;
+        m->bus_unpack(in->biu_debt);
+    } else {
+        m->biu_debt = int32_t(in->biu_debt);
+        if (m->bus_sim) { m->bus_flush(); m->bs_fa_pending = false; }
+    }
+    m->watchdog_cycles    = in->wd_vint & 0x003FFFFFu;
+    m->vint_done          = (in->wd_vint & 0x40000000u) ? 1 : 0;
+    m->watchdog_enabled   = (in->wd_vint & 0x80000000u) == 0;
     /* 🖼️ LINE 0's VIDEO REGISTERS. They are latched into `raster_log[0]` as the PREVIOUS
      * frame wraps (advance_raster), and the log is not in a snapshot -- so the first
      * frame after any restore drew its top line with the registers of whatever ran
@@ -2787,10 +3125,36 @@ NGPC_API int ngpc_read_mem(ngpc_t* h, uint32_t addr, uint8_t* out, uint32_t n) {
      * (Pocket Tennis did not diverge in the same test -- whether a byte is pending
      * at the frame boundary depends on the game's protocol.) */
     const bool rx_pending = m->serial_rx_pending;
+    const uint8_t admod = m->mem[kAdmodAddress];           /* ADC-007: a read of 61H.. clears EOCF */
+    const uint64_t irqs = m->irq_pending;                   /* ...and INTAD: not the host's to do  */
     const uint32_t rx_reads = m->serial_rx_read_count;
+    /* ⛔ NOR MAY IT LEAVE A TRACE IN WHAT THE CPU IS SAID TO HAVE DONE.
+     *
+     * read8 also feeds the RAM-hygiene check (a read of work RAM never written), the
+     * read log, and the per-instruction bus-wait accumulators. A host read is none of
+     * those: the hygiene report blamed the game's current PC for bytes a Python tool
+     * had inspected (found 2026-12-11 on a homebrew bench: a clean boot, two m.read()
+     * before frame 1 -> two "uninitialised reads by _main"), and a wait charged here
+     * would be paid by the next guest instruction. */
+    const bool hyg_on = m->hygiene_on;
+    const uint32_t rlog_lo = m->rlog_lo, rlog_hi = m->rlog_hi;
+    const uint32_t aw = m->access_wait, aw_q4 = m->access_wait_q4;
+    const uint32_t fbytes = m->fetch_bytes, bios_ch = m->dbg_bios_charges;
+    const int32_t fbc16 = m->fetch_bc16;
+    m->hygiene_on = false;
+    m->rlog_lo = 1; m->rlog_hi = 0;            /* lo > hi == logging off */
+    m->host_view = true;
     for (uint32_t i = 0; i < n; ++i) out[i] = m->read8(addr + i);
+    m->host_view = false;
+    m->hygiene_on = hyg_on;
+    m->rlog_lo = rlog_lo; m->rlog_hi = rlog_hi;
+    m->access_wait = aw; m->access_wait_q4 = aw_q4;
+    m->fetch_bytes = fbytes; m->dbg_bios_charges = bios_ch;
+    m->fetch_bc16 = fbc16;
     m->serial_rx_pending = rx_pending;
     m->serial_rx_read_count = rx_reads;
+    m->mem[kAdmodAddress] = admod;
+    m->irq_pending = irqs;
     return 0;
 }
 

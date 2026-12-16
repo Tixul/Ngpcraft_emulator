@@ -85,6 +85,9 @@ class MicroDmaRequestsDoNotCoalesceTests(unittest.TestCase):
         cpu.cregs[CREG_DMAD0] = SINK
         cpu.cregs[CREG_DMAC0] = 0xFFFF
         cpu.cregs[CREG_DMAM0] = DMAM_INCREMENT_SOURCE_BYTE
+        # The hand-off leaves IFF = 7 (DI), and under DI a console serves NO micro-DMA
+        # (DMA-102, hw_test_conformite 15/12). A game takes its HBlank DMA after EI.
+        cpu.iff_level = 6                         # level-6 mask: no CPU interrupt here
         m.set_cpu(cpu)
         m.write(DMA0V, bytes([INTT0_VECTOR]))
         m.write(TRUN, bytes([TRUN_ARMED]))

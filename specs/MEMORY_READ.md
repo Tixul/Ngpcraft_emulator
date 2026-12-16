@@ -72,6 +72,18 @@ holds the upper 8 — so the 16-bit word is `(result << 6) | 0x3F`, which is exa
 why the BIOS does `ldw WA,(0x60); srl 6`. We model a **healthy battery** (full
 scale, `0xFFFF`).
 
+**Reads with a side effect** (2026-12-16; a HOST read through `ngpc_read_mem` —
+debugger, rewind, run-ahead — undoes them, like SC0BUF's):
+
+- `0x61`/`0x63`/`0x65`/`0x67` (high byte of a result): a CPU read clears ADMOD
+  `EOCF` and the INTAD request (ADC-007, Toshiba p171-173; INT-033 p33).
+- `0x70`..`0x7A` (priority registers): bit 3 / bit 7 read the **request
+  flip-flop** of the channel in that nibble, not what was written; the level bits
+  read back as written (INT-020, Toshiba p28-30). Writing 0 to bit 3 / bit 7
+  clears that request — except INTAD and INTRX0, which only a read clears
+  (INT-033). So the hand-off's INTE45 reads `0x54` (levels) plus pending bits,
+  not the `0xDC` the BIOS wrote.
+
 > *Deliberate deviation from the oracle:* the reference emulator resets these to
 > `0x00`. That is fine for it — it HLE's the BIOS and never reads the A/D. We run
 > the **real** BIOS boot, where a zero reads as a **flat battery** and the BIOS

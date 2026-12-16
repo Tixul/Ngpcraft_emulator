@@ -864,18 +864,25 @@ unsigned exec_one(Machine& m, Z80& z) {
 /* --- the seam -------------------------------------------------------------- */
 
 void io_action_write(Machine& m, uint32_t address, uint8_t value) {
+    /* INT-020: writing 0 to IxxC (bit 3 / bit 7 of 70H-7AH) clears that request. */
+    if (address >= 0x70 && address <= 0x7A) m.irq_clear_requests(address, value);
     /* WDMOD/WDCR. Bit 7 of WDMOD arms the counter and arming restarts it; WDCR
      * takes two magic codes and ignores everything else -- 0x4E is the refresh
      * the SDK asks for every 100 ms, 0xB1 switches the watchdog off (which is
      * what a cartridge built with the Toshiba startup does: WDMOD=0, WDCR=0xB1).
      * Same semantics as ares/ngp/cpu/io.cpp, and as the retail BIOS's own use. */
+    /* PWR-409 (Toshiba TMP95C061 p176-180): switching it OFF takes TWO steps --
+     * WDMOD<WDTE> = 0, THEN B1H in WDCR; either one alone does nothing (that is
+     * the protection against a runaway program). Switching it ON is WDTE = 1
+     * alone, and does NOT clear the counter: only 4EH does, and the counter kept
+     * running while it was off. The core used to disable on WDTE = 0 alone, on
+     * B1H alone, and cleared the counter on every WDMOD write with bit 7 set. */
     if (address == kWatchdogModeIo) {
-        m.watchdog_enabled = (value & 0x80) != 0;
-        if (m.watchdog_enabled) m.watchdog_clear();
+        if (value & 0x80) m.watchdog_enabled = true;
     } else if (address == kWatchdogIo && value == kWatchdogClearCode) {
         m.watchdog_clear();
     } else if (address == kWatchdogIo && value == kWatchdogDisableCode) {
-        m.watchdog_reset(false);
+        if (!(m.mem[kWatchdogModeIo] & 0x80)) m.watchdog_enabled = false;
     } else if (address == kZ80ResetRegister || address == kZ80NmiRegister ||
         address == kZ80CommRegister) {
         z80_control_write(m, address, value);
@@ -896,7 +903,14 @@ void io_action_write(Machine& m, uint32_t address, uint8_t value) {
             m.serial_tx_byte = value;
             m.serial_tx_busy = true;
             m.serial_tx_shifting = false;  /* not on the wire yet: CTS may hold the START */
-            m.serial_tx_cycles = m.serial_byte_cycles();
+            /* + ONE BIT: INTTX0 rises about one bit time AFTER the stop bit, not at it
+             * (console, ROM hw_test_conformite, 15/12: SC0BUF write -> INTTX0 =
+             * 3621..3665 clocks at 320 clocks/bit, 3200 for the 10-bit frame, ~140 of
+             * handler latency). The byte reaches the wire at the same moment; a
+             * single-buffer UART cannot start the next one any earlier anyway. */
+            const unsigned sm = (m.mem[0x000052] >> 2) & 0x3;
+            const int32_t frame = m.serial_byte_cycles();
+            m.serial_tx_cycles = frame + frame / int32_t(sm ? sm + 8 : 10);
         }
         ++m.serial_tx_count;      /* debugger: the game IS talking, even if held */
     }

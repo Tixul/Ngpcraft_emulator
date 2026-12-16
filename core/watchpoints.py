@@ -1,3 +1,7 @@
+# ⛔ CŒUR PYTHON GELÉ (16/12/2026, accord de Tixul) : plus aucune correction ici.
+#   Les jeux tournent sur le cœur C++ (cpp/src) ; c'est lui qu'on corrige, contre les
+#   mesures console et la doc Toshiba. Ses tests sont exclus par défaut : voir
+#   tests/conftest.py (« python_gele », pytest --python-gele).
 """Memory watchpoint registry and event-log match helpers (v2).
 
 A watchpoint is a passive observer: it does not change execution.  v2

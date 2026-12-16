@@ -40,6 +40,20 @@ The hand-off seed is opt-in at the session level (default ON for
 the UI ; off for the CLI). The raw bootstrap is preserved at
 `EmulatorSession.machine.cpu` for callers that want to compare.
 
+### 1-bis. The C++ core's three reset modes (2026-12-16)
+
+`ngpc_reset` (`cpp/src/core.cpp`) has three modes, and only the first two are
+about the cartridge's entry point:
+
+| Mode | PC | CPU | I/O page |
+|---|---|---|---|
+| **RAW** (`bios_handoff=False`) | cart entry | all zero | power-on page, nothing seeded |
+| **HAND-OFF** (default) | cart entry | XSP 6C00H, IFF 7 (what the BIOS leaves) | `kIoPageReset` = the page AFTER the BIOS |
+| **BIOS BOOT** (`real_bios=True`) | the hardware reset vector (table at FFFF00H -> FF204AH), or VECT_SHUTDOWN if the RAM marker 0x6C7A says the console has booted before | cold: **XSP 100H, IFF 7** (Toshiba p15/p17/p22, CPU-002 -- the CPU used to start all zero, IFF 0); resume: XSP = the BIOS boot stack, WDMOD 14H (a resume is not a reset: the watchdog stays as the POWER handler left it) | cold: `kIoPageToshibaReset`, the Toshiba "after reset" bits |
+
+In BIOS BOOT the core presses POWER itself, once, the first time the BIOS parks on
+a HALT in BIOS space (`power_nmi_count`), so `run_frames` does not stop there.
+
 ---
 
 ## 2. BIOS hand-off values
@@ -110,12 +124,13 @@ compiled ROM that does `CALL`/`PUSH` immediately.
 > - **TMP95C061 timers 0..3** and the **A/D converter** are modelled — see
 >   `specs/TIMERS.md` and `specs/ADC.md`.
 
-Still not modelled:
+Still not modelled (updated 2026-12-16 -- the Z80 and its PSG, the RTC with its
+alarm, and the micro-DMA engine have all landed since; see `Z80_SOUND_CPU.md`,
+`MICRO_DMA.md`):
 
-- Z80 sub-CPU / PSG audio
-- RTC (the `VECT_RTCGET` BIOS call reads the host clock; there is no RTC
-  peripheral / alarm model)
-- 16-bit timers 4/5, micro-DMA engine
+- 16-bit timers 4/5 (TMR16-103..105 in `conformite/`)
+- what the hand-off page holds at 0x50-0x53 and a few other I/O bytes, of unknown
+  origin (SIO-010) -- ROM `HW-test/hw_test_entry_page` is waiting for the console
 
 ---
 

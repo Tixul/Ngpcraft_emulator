@@ -234,6 +234,17 @@ pixel**, 5 wide by 7 tall inside the 8x8 cell, one column of left bearing and
 the eighth row left clear so lines never touch. `gen_crt0.py` packs them into
 `font_2bpp.bin`.
 
+Since 2026-12-16 (BIOS-311) it fills the rest of the 256 codes the way the
+retail SYSFONTSET lays them out, because games print Japanese with it: gauge,
+block and frame pieces at `0x02-0x0F`, arrows at `0x10-0x13`, the clock kanji
+年月日火水木金土 at `0x14-0x1B`, hiragana at `0x86-0x9F` and `0xE0-0xFD`,
+half-width katakana at `0xA1-0xDF` (JIS X 0201), voicing marks at `0xFE/0xFF`.
+Kana and kanji are 7 wide by 7 tall. **Every one was drawn here**: the retail
+font (CPU `0xFF8DCF`, 0x800 bytes 1bpp) was read only to learn which character
+sits at which code. `0x1C-0x1F` are SNK's logo in the retail font, a trademark,
+and stay blank on purpose — it is also where `core/bios_fingerprint.py` puts
+Metal Slug 2nd Mission's 64 bytes.
+
 Two things about it are worth knowing, because both were once wrong and both
 produced menus that were almost letters and completely unreadable.
 

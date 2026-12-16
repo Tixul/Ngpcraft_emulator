@@ -12,13 +12,19 @@ frames already recorded -- at the CONSOLE's rate, 6.144 MHz / (515 x 199) -- ext
 waits in a short buffer, and whatever is missing at the end is padded with silence.
 Fast-forward and slow motion therefore record at real speed, sound included.
 
-Without ffmpeg the sound is still kept: the WAV is the one file that needs nothing.
+Without ffmpeg (the Windows exe does not ship it, and few players have it on the PATH:
+issue #35) the video is still made, here, in Python: an AVI holding Motion-JPEG frames
+and the PCM sound. Every common player and video site reads it; it is just bigger than
+the MP4.
 """
 from __future__ import annotations
 
+import io
 import os
 import shutil
+import struct
 import subprocess
+import sys
 import tempfile
 import wave
 from pathlib import Path
@@ -35,7 +41,95 @@ _SLACK = SAMPLE_RATE // 2                # audio allowed to run ahead, in sample
 
 
 def find_ffmpeg() -> str | None:
-    return shutil.which("ffmpeg")
+    """On the PATH, or dropped beside the emulator (the exe's folder, or the sources')."""
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+    here = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).parent
+    for folder in (here, here / "ffmpeg", here / "ffmpeg" / "bin"):
+        if (folder / name).is_file():
+            return str(folder / name)
+    return None
+
+
+# AVI 1.0 offsets are 32-bit and some players read them signed: stay under 2 GB.
+AVI_LIMIT = 0x7F000000
+JPEG_QUALITY = 90
+# x2, not the MP4's x4: a detailed screen is ~100 KB a frame in JPEG at x4, which fills
+# 2 GB in five minutes; at x2 ten minutes fit. 4:2:0 chroma still lines up with the
+# 2x2 blocks, so no colour bleeds across a pixel edge.
+AVI_SCALE = 2
+
+
+def _chunk(fourcc: bytes, data: bytes) -> bytes:
+    return fourcc + struct.pack("<I", len(data)) + data + (b"\0" if len(data) & 1 else b"")
+
+
+def write_avi(frames_path: Path, wav_path: Path, out: Path, frames: int) -> int:
+    """Motion-JPEG + PCM AVI, made without ffmpeg. Frame i carries the sound samples
+    round(i*SR/FPS) .. round((i+1)*SR/FPS), so the picture and the sound share one
+    clock, as in the WAV. Returns the frames written (fewer only past AVI_LIMIT)."""
+    from PIL import Image
+
+    w, h = WIDTH * AVI_SCALE, HEIGHT * AVI_SCALE
+    frame_bytes = WIDTH * HEIGHT * 3
+    rate, scale = 6144000, 515 * 199                       # FPS as an exact ratio
+    with wave.open(str(wav_path)) as wav, open(frames_path, "rb") as raw, \
+            open(out, "wb") as f:
+        def headers(n_frames: int, n_samples: int, biggest: int) -> bytes:
+            avih = struct.pack("<10I4I", round(1e6 / FPS), 4 * 1024 * 1024, 0,
+                               0x10 | 0x100, n_frames, 0, 2, biggest, w, h, 0, 0, 0, 0)
+            vstrh = struct.pack("<4s4sIHHIIIIIIIIhhhh", b"vids", b"MJPG", 0, 0, 0, 0,
+                                scale, rate, 0, n_frames, biggest, 0xFFFFFFFF, 0,
+                                0, 0, w, h)
+            vstrf = struct.pack("<IiiHH4sIiiII", 40, w, h, 1, 24, b"MJPG", w * h * 3,
+                                0, 0, 0, 0)
+            astrh = struct.pack("<4s4sIHHIIIIIIIIhhhh", b"auds", b"\0\0\0\0", 0, 0, 0,
+                                0, BYTES_PER_SAMPLE, SAMPLE_RATE * BYTES_PER_SAMPLE, 0,
+                                n_samples, SAMPLE_RATE, 0xFFFFFFFF, BYTES_PER_SAMPLE,
+                                0, 0, 0, 0)
+            astrf = struct.pack("<HHIIHH", 1, 2, SAMPLE_RATE,
+                                SAMPLE_RATE * BYTES_PER_SAMPLE, BYTES_PER_SAMPLE, 16)
+            hdrl = (b"hdrl" + _chunk(b"avih", avih)
+                    + _chunk(b"LIST", b"strl" + _chunk(b"strh", vstrh) + _chunk(b"strf", vstrf))
+                    + _chunk(b"LIST", b"strl" + _chunk(b"strh", astrh) + _chunk(b"strf", astrf)))
+            return _chunk(b"LIST", hdrl)
+
+        head = headers(0, 0, 0)                            # placeholder, same length
+        f.write(b"RIFF\0\0\0\0AVI " + head + b"LIST\0\0\0\0movi")
+        movi = f.tell() - 4                                # idx1 offsets count from here
+        index = []
+        biggest = written = samples = 0
+        for i in range(frames):
+            rgb = raw.read(frame_bytes)
+            if len(rgb) < frame_bytes:
+                break
+            img = Image.frombuffer("RGB", (WIDTH, HEIGHT), rgb, "raw", "RGB", 0, 1)
+            buf = io.BytesIO()
+            img.resize((w, h), Image.NEAREST).save(buf, "JPEG", quality=JPEG_QUALITY,
+                                                   subsampling=2)
+            jpeg = buf.getvalue()
+            end = round((i + 1) * SAMPLE_RATE / FPS)
+            pcm = wav.readframes(end - samples)
+            if f.tell() + len(jpeg) + len(pcm) + 16 * (len(index) + 2) + 64 > AVI_LIMIT:
+                break
+            for fourcc, data, flags in ((b"00dc", jpeg, 0x10), (b"01wb", pcm, 0x10)):
+                index.append(struct.pack("<4sIII", fourcc, flags, f.tell() - movi, len(data)))
+                f.write(_chunk(fourcc, data))
+            biggest = max(biggest, len(jpeg), len(pcm))
+            samples += len(pcm) // BYTES_PER_SAMPLE
+            written += 1
+        movi_end = f.tell()
+        f.write(_chunk(b"idx1", b"".join(index)))
+        total = f.tell()
+        f.seek(4)
+        f.write(struct.pack("<I", total - 8))
+        f.seek(12)
+        f.write(headers(written, samples, biggest))
+        f.seek(movi - 4)                                   # LIST size counts "movi"
+        f.write(struct.pack("<I", movi_end - movi))
+    return written
 
 
 class VideoRecording:
@@ -99,16 +193,24 @@ class VideoRecording:
         self._raw.close()
 
     def export(self, ffmpeg: str | None) -> list[Path]:
-        """Close, then write the MP4 (or, with no ffmpeg, the WAV alone). Returns the
+        """Close, then write the MP4 (or, with no ffmpeg, an MJPEG AVI). Returns the
         files produced; the scratch folder is removed either way."""
         self.close()
         try:
             if self.frames == 0:
                 return []
             if ffmpeg is None:
-                wav = self.path.with_suffix(".wav")
-                os.replace(self._dir / "sound.wav", wav)
-                return [wav]
+                avi = self.path.with_suffix(".avi")
+                tmp = self.path.with_name(self.path.stem + ".part.avi")
+                try:
+                    write_avi(self._dir / "frames.rgb", self._dir / "sound.wav", tmp,
+                              self.frames)
+                except BaseException:
+                    if tmp.exists():
+                        tmp.unlink()
+                    raise
+                os.replace(tmp, avi)
+                return [avi]
             tmp = self.path.with_name(self.path.stem + ".part.mp4")
             cmd = [ffmpeg, "-y", "-loglevel", "error",
                    "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{WIDTH}x{HEIGHT}",

@@ -37,10 +37,19 @@ SNK's system documentation requires writing the clear code `0x4E` to WDCR at
 I/O `0x006F` periodically, and `ngpcspec.txt` recommends an interval no longer
 than about 100 ms.
 
-- a valid `0x4E` write restarts the deadline;
-- WDMOD at `0x006E` bit 7 arms the counter; arming restarts it;
-- WDCR code `0xB1` switches the watchdog off — what the Toshiba startup emits
-  (`WDMOD=0`, `WDCR=0xB1`) and what the BIOS uses while it boots;
+- a valid `0x4E` write restarts the deadline — and it is the ONLY thing that does;
+- WDMOD at `0x006E` bit 7 arms the counter; arming does **not** clear it
+  (PWR-409, Toshiba p176-180; until 2026-12-16 every WDMOD write with bit 7 set
+  cleared it, so a game rewriting WDMOD looked like it refreshed);
+- switching it off takes TWO steps: WDTE (bit 7) = 0 **then** WDCR code `0xB1` —
+  what the Toshiba startup emits (`WDMOD=0`, `WDCR=0xB1`) and what the BIOS uses;
+  either alone does nothing;
+- the counter is a free-running 22-stage binary counter that keeps counting while
+  the watchdog is off; WDTP picks the stage whose OVERFLOW is the time-out. So
+  shortening the period (the BIOS writes `WDMOD=0x14`, 2^16, one instruction
+  before `0xB1`) does not bite at once just because the counter is already past
+  2^16 — a first model that compared `counter >= period` did, and broke every
+  BIOS flash save;
 - instruction, interrupt-entry and HALT-idle cycles all advance it;
 - on expiry the counter **re-arms**, as in ares, so a ROM that never refreshes
   reports once per period instead of once per session.

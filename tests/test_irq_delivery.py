@@ -72,22 +72,23 @@ def _seeded_cpu(view, *, pc=None, xsp=0x6C00, iff_level=0):
 
 
 class RetiOpcodeTests(unittest.TestCase):
-    def test_reti_pops_pc_then_sr_and_advances_xsp_by_6(self) -> None:
+    def test_reti_pops_sr_then_pc_and_advances_xsp_by_6(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             rom_path = Path(tmpdir) / "demo.ngc"
             _write_demo_rom(rom_path, b"\x07")  # RETI
             view = load_fetch_view(rom_path)
             cpu = _seeded_cpu(view, xsp=0x6BFA)
-            # Stack layout (top-down):
-            # 0x6BFA..0x6BFD = saved PC = 0x00201234 (little-endian)
-            # 0x6BFE..0x6BFF = saved SR = 0x8881 (CF=1, SF=1, MAX, SYSM)
+            # Stack layout (top-down), INT-601 as the console showed it on 15/12
+            # (hw_test_conformite: SR at (XSP), PC at (XSP+2)):
+            # 0x6BFA..0x6BFB = saved SR = 0x8881 (CF=1, SF=1, MAX, SYSM)
+            # 0x6BFC..0x6BFF = saved PC = 0x00201234 (little-endian)
             memory = {
-                0x006BFA: 0x34,
-                0x006BFB: 0x12,
-                0x006BFC: 0x20,
-                0x006BFD: 0x00,
-                0x006BFE: 0x81,
-                0x006BFF: 0x88,
+                0x006BFA: 0x81,
+                0x006BFB: 0x88,
+                0x006BFC: 0x34,
+                0x006BFD: 0x12,
+                0x006BFE: 0x20,
+                0x006BFF: 0x00,
             }
             result = build_execute_next(view, cpu_state=cpu, memory_bytes=memory)
             self.assertEqual(result.status, "executed")
@@ -110,12 +111,12 @@ class RetiOpcodeTests(unittest.TestCase):
             cpu = _seeded_cpu(view, pc=0x006FCC, xsp=0x6BFA)
             memory = {
                 0x006FCC: 0x07,
-                0x006BFA: 0x34,
-                0x006BFB: 0x12,
-                0x006BFC: 0x20,
-                0x006BFD: 0x00,
-                0x006BFE: 0x00,
-                0x006BFF: 0x88,
+                0x006BFA: 0x00,      # SR at (XSP) -- INT-601
+                0x006BFB: 0x88,
+                0x006BFC: 0x34,      # PC at (XSP+2)
+                0x006BFD: 0x12,
+                0x006BFE: 0x20,
+                0x006BFF: 0x00,
             }
             result = build_execute_next(view, cpu_state=cpu, memory_bytes=memory)
             self.assertEqual(result.status, "executed")
@@ -256,15 +257,14 @@ class TryDeliverPendingIrqTests(unittest.TestCase):
             self.assertEqual(result.after_cpu.pc, VBLANK_VECTOR_ADDRESS)
             # XSP advanced down by 6 (4B PC + 2B SR).
             self.assertEqual(result.after_cpu.regs.xsp, 0x6BFA)
-            # Toshiba convention: PC ends on TOP of stack (lowest address) so
-            # RETI pops PC first. PC bytes at XSP..XSP+3 = 0x6BFA..0x6BFD.
+            # Toshiba's frame, confirmed on a console 15/12 (INT-601): SR on TOP of
+            # the stack (lowest address), PC above it. SR at 0x6BFA..0x6BFB.
+            self.assertEqual(result.after_memory[0x6BFA], 0x00)
+            self.assertEqual(result.after_memory[0x6BFB], 0x88)  # MAX+SYSM
             pc_bytes = bytes(
-                result.after_memory[0x6BFA + i] for i in range(4)
+                result.after_memory[0x6BFC + i] for i in range(4)
             )
             self.assertEqual(int.from_bytes(pc_bytes, "little"), 0x00200040)
-            # SR is at XSP+4..XSP+5 = 0x6BFE..0x6BFF (below PC in the frame).
-            self.assertEqual(result.after_memory[0x6BFE], 0x00)
-            self.assertEqual(result.after_memory[0x6BFF], 0x88)  # MAX+SYSM
             # Toshiba manual: on acceptance the mask is set to a value HIGHER BY
             # ONE than the received level (capped at 7), so the handler is not
             # re-entered by its own level.

@@ -82,7 +82,8 @@ class HorizontalRasterNativeTests(unittest.TestCase):
             self.assertEqual(summary.executed, 1)
             state = self.m.aux_state()
             self.assertEqual((state.cycle_residue, state.scanline), (1, next_line))
-            self.assertEqual(self.m.read(RAS_H, 2), bytes([128, next_line]))
+            # RAS.V names the line being PREPARED, one ahead of the screen (INT-454).
+            self.assertEqual(self.m.read(RAS_H, 2), bytes([128, (next_line + 1) % 199]))
             self.assertEqual(state.frame_count, before_frame + int(line == 198))
 
     def test_cpu_byte_and_word_loads_use_live_register(self) -> None:

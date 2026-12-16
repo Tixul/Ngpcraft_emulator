@@ -849,19 +849,48 @@ class NativeSession:
         """
         return render_frame(self.video_memory(), self.machine.raster_log())
 
-    # The compat palette lives at 0x8380..0x83FF and, for a MONOCHROME cartridge, holds
-    # the COLOUR THEME the player picked in the BIOS's own setup screens -- the NGPC's
-    # Game Boy Color trick. The BIOS keeps its master copy in battery-backed RAM at
-    # 0x6DD8 and blits it across when a dirty flag is set (its routine at 0xFF4FDF:
-    # `lda XIY,(0x6DD8) / lda XIX,(0x8380) / ld BC,0x40 / ldirw`).
+    # The compat palette lives at 0x8380..0x83FF and holds the COLOUR THEME the player
+    # picked in the BIOS's own setup screens -- the NGPC's Game Boy Color trick.
     #
-    # In hand-off mode we never run that code AND never restore the coin cell -- the
-    # game deliberately boots on a zeroed slate so the picture is deterministic. So the
-    # theme has to be fetched from the saved cell by hand, and ONLY the theme: restoring
-    # the whole 12 KiB would put the BIOS's work RAM back under the game and undo that
-    # determinism. Without this the core's built-in grey ramp stands and the player's
-    # choice -- a green ramp, say -- silently does nothing.
+    # ⛔ THE PLAYER'S SETTING IS ONE BYTE, 0x6F94 (0..4) -- NOT THE 128 BYTES AT 0x6DD8.
+    # We used to copy 0x6DD8 from the saved cell, believing it was "the BIOS's master
+    # copy". It is the BIOS's WORK copy: whatever its last screen left there (its menus
+    # paint their own palettes through it). What the BIOS does on the way to a game,
+    # read off the retail image (Tixul, 15/12 -- "les réglages BIOS quels qu'ils soient"):
+    #
+    #   0xFF265C  cp (6F94),04 / jr LE / ld (6F94),00   a choice past 4 becomes 0
+    #             ld A,(6F94) / calr 0xFF5086
+    #   0xFF5086  XHL = 0xFF50B5 + A*16                  five 16-byte ramps in ROM
+    #             8 x ldirw 8 words -> 0x6DD8, (6DC5)=1   the IRQ then blits it to 0x8380
+    #
+    # So the hand-off picked NONE of the five: every choice gave the same picture, the
+    # menu's leftovers. Measured on the real-BIOS boot, the game is handed 0x6DD8 ==
+    # 0x8380 == that ramp eight times, for a colour cartridge as for a mono one.
+    #
+    # In hand-off mode we never run that code, so it is done here from the BIOS image
+    # itself (the table address is read out of the routine, not hard-coded). A console
+    # that has never booted (no cell, or the 0x6C7A marker blank) keeps the core's own
+    # power-on state: a real one cannot reach a game before the setup wizard has run.
     _THEME_ADDR, _THEME_LEN = 0x006DD8, 0x80
+    _THEME_CHOICE = 0x006F94
+    _THEME_ROUTINE = 0xFF5086
+    _THEME_ROUTINE_HEAD = bytes.fromhex("3b2914c9ee04f2")   # push XHL/BC/A, sll 4,A, lda XHL,
+    _BOOTED_MARKER = 0x006C7A
+
+    def _bios_theme(self, choice: int) -> "bytes | None":
+        """The 128 bytes the BIOS would build for `choice`, or None if the loaded image is
+        not the retail BIOS (the clean-room HLE image has no setup and no table)."""
+        try:
+            head = self.machine.read(self._THEME_ROUTINE, len(self._THEME_ROUTINE_HEAD) + 3)
+        except Exception:
+            return None
+        if head[:len(self._THEME_ROUTINE_HEAD)] != self._THEME_ROUTINE_HEAD:
+            return None
+        table = int.from_bytes(head[len(self._THEME_ROUTINE_HEAD):], "little")
+        a = (choice << 4) & 0xFF
+        index = a - 0x100 if a & 0x80 else a          # the 8-bit index register is signed
+        ramp = self.machine.read(table + index, 16)
+        return ramp * 8
 
     def _apply_bios_colour_theme(self) -> None:
         # ⚡ NOT ON THE MONO NGP. The theme is a K2GE feature -- that silicon has no
@@ -877,12 +906,25 @@ class NativeSession:
             cell = self.ram_path.read_bytes()
         except OSError:
             return
-        off = self._THEME_ADDR - native.RAM_START
-        theme = cell[off:off + self._THEME_LEN]
-        # A console that never completed the BIOS setup leaves this all zero, which as a
-        # palette is an all-black screen -- keep the core's grey ramp for that case.
-        if len(theme) == self._THEME_LEN and any(theme):
-            self.machine.write(0x008380, theme)
+        base = native.RAM_START
+        if len(cell) < self._THEME_CHOICE - base + 1:
+            return
+        if not any(cell[self._BOOTED_MARKER - base:self._BOOTED_MARKER - base + 2]):
+            return                                    # never booted: no setup done yet
+        choice = cell[self._THEME_CHOICE - base]
+        if choice < 0x80 and choice > 4:              # `cp 04 / jr LE` is a SIGNED compare
+            choice = 0
+        theme = self._bios_theme(choice)
+        if theme is None:
+            # Not the retail image: the old behaviour, the cell's work copy if any.
+            off = self._THEME_ADDR - base
+            theme = cell[off:off + self._THEME_LEN]
+            if len(theme) == self._THEME_LEN and any(theme):
+                self.machine.write(0x008380, theme)
+            return
+        self.machine.write(self._THEME_CHOICE, bytes([choice]))
+        self.machine.write(self._THEME_ADDR, theme)
+        self.machine.write(0x008380, theme)
 
     # The BIOS SYSTEM PAGE (0x6C00-0x6FFF) holds the console's own settings: the LANGUAGE
     # and date the player set, plus BIOS scratch. Sibling to _apply_bios_colour_theme, which
