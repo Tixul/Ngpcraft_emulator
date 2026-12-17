@@ -75,8 +75,35 @@ def test_catalog_keeps_only_what_the_author_allowed():
     assert [g.slug for g in games] == ["tetris"]
     g = games[0]
     assert g.images == ["https://firebasestorage.googleapis.com/a.png"]   # other hosts dropped
-    assert g.page == "https://www.ngpc-dev.com/games/about/?g=tetris"
+    assert g.page == "https://www.ngpc-dev.com/tetris/"   # a leaderboard game: its own page
     assert g.mark == "3"
+
+
+def test_game_links_go_where_the_site_s_own_tiles_go():
+    # Reported 17/12: every card opened /games/about/?g=<slug>, an empty page for the
+    # catalogue's games (all leaderboard games, page /<slug>/). Rule read on the site.
+    assert cat.site_path("bw", {"leaderboardPath": "/bw/"}) == "/bw/"
+    assert cat.site_path("bw", {}) == "/bw/"
+    assert cat.site_path("ov", {"leaderboardPath": "/overrev/"}) == "/overrev/"
+    assert cat.site_path("pz", {"section": "solo"}) == "/games/about/?g=pz"
+    assert cat.site_path("pz", {"section": "solo", "leaderboardPath": "/play/solo/pz/"}) \
+        == "/games/about/?g=pz"
+    assert cat.site_path("qr", {"section": "solo", "leaderboardPath": "/qr/"}) == "/qr/"
+    for bad in ("https://evil.example.com/", "//evil.example.com/", "/a/../b/", 3):
+        assert cat.site_path("x", {"leaderboardPath": bad}) == "/x/"
+    games = cat.parse_catalog({"games": [{"slug": "bw", "name": "Neo Bowling"},
+                                          {"slug": "pz", "name": "Puzzle"}]})
+    cat.apply_site_paths(games, [("pz", {"section": "solo"}), ("zz", {})])
+    assert [g.page for g in games] == ["https://www.ngpc-dev.com/bw/",
+                                       "https://www.ngpc-dev.com/games/about/?g=pz"]
+
+
+def test_fetch_games_without_the_collection_still_links_the_game_page():
+    def fetch(url, limit):
+        if url == cat.CATALOG_URL:
+            return b'{"games": [{"slug": "tt", "name": "Tetris"}]}'
+        raise OSError("offline")
+    assert [g.page for g in cat.fetch_games(fetch)] == ["https://www.ngpc-dev.com/tt/"]
 
 
 def test_catalog_without_a_game_list_is_an_error_not_an_empty_page():

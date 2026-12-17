@@ -158,6 +158,22 @@ class HleBiosSave(unittest.TestCase):
     def _erase_card1(self) -> int:
         return self._syscall(wa=(VECT_FLASHERS << 8) | 1, bc=SAVE_BLOCK << 8)
 
+    def test_flashprotect_on_a_console_protects_nothing_and_eats_0x6000(self):
+        """FLASH-008. SNK: FLASHPROTECT only acts on the development board's CS1 card;
+        on a NEOGEO POCKET alone it is 'invalid', and it destroys user RAM from 0x6000.
+        The retail routine (0xFF70CA) run in this core: 0x300 bytes of code copied to
+        0x6000, RA3 = 0xFF, the game's block still erasable. This image used to protect
+        the save block on the game's own chip and leave 0x6000 alone."""
+        self.m.write(0x6000, b"\x5A" * 0x400)
+        self.assertEqual(self._syscall(wa=(0x0D << 8) | 0, bc=(SAVE_BLOCK << 8) | 1,
+                                       de=1 << 8), 0xFF)
+        ram = self.m.read(0x6000, 0x400)
+        self.assertGreater(sum(x != 0x5A for x in ram[:0x300]), 0x200, "0x6000.. untouched")
+        self.assertEqual(ram[0x300:], b"\x5A" * 0x100, "past 0x62FF is not the routine's")
+        self.m.flash_restore(CART + SAVE_OFFSET, b"\x00" * 16)
+        self.assertEqual(self._erase(SAVE_BLOCK), SYS_SUCCESS, "the save block was protected")
+        self.assertEqual(self.m.read(CART + SAVE_OFFSET, 4), b"\xFF" * 4)
+
     # --- the RTC alarm (vector 9) --------------------------------------------
     # It lives next door to the flash vectors, and that proximity was a hazard: one
     # doc numbers FLASHPROTECT 9, and 9 is ALARMSET. Wiring by that number would have
@@ -211,12 +227,63 @@ class HleBiosSave(unittest.TestCase):
                                     SYS_SUCCESS)
                 self.assertEqual(self.m.read(0x000098, 3), before, "half-armed alarm")
 
-    def test_the_any_day_wildcard_becomes_the_chips_own(self):
-        """The SDK spells 'every day' 0xFF; the chip spells it 0. The retail BIOS
-        normalises before the register ever sees it -- an impossible day would
-        otherwise mean NEVER, silently."""
-        self.assertEqual(self._alarmset(self.VECT_ALARMSET, 0xFF, 0x09, 0x00), SYS_SUCCESS)
-        self.assertEqual(self.m.read(0x000098, 1)[0], 0x00)
+    def _set_clock(self, clock: bytes) -> None:
+        """Year, month, day, hour, minute, second (BCD) into 0x91..0x96, by the CPU."""
+        code = bytearray()
+        for a, v in zip(range(0x91, 0x97), clock):
+            code += bytes([0xF1, a, 0x00, 0x00, v])                 # ld (a),v
+        code += b"\x05"                                            # halt
+        self.m.write(0x4800, bytes(code))
+        st = self.m.cpu(); st.pc = 0x4800; self.m.set_cpu(st)
+        self.m.run(20, record=False)
+
+    # Read off the RETAIL routine in this core (bios.bin, 17/12/2026): clock, request
+    # (day, hour, minute; 0xFF = any) -> what lands in 0x98..0x9A and 0x6C42..0x6C44.
+    RETAIL_RESOLUTION = [
+        ("261217091500", "ff1030", "171030"),   # later today
+        ("261217111500", "ff1030", "181030"),   # passed: tomorrow
+        ("261217091500", "18ff30", "180030"),   # another day: its first matching minute
+        ("261217094500", "ffff30", "171030"),   # next hour
+        ("261217091500", "ff09ff", "170916"),   # the next minute, never the current one
+        ("261217091530", "ff0915", "180915"),   # 09:15 with 30 s left is already gone
+        ("261217095900", "1709ff", "170900"),   # a fixed day with no slot left: next month
+        ("261217235900", "17ffff", "170000"),
+        ("261217235900", "ff23ff", "182300"),
+        ("261231235000", "ffff10", "010010"),   # year end
+        ("270228235000", "ffff10", "010010"),   # 28 February...
+        ("280228235000", "ffff10", "290010"),   # ...of a leap year
+        ("261217091500", "1710ff", "171000"),
+        ("261217091500", "20013a", "20013a"),   # loose BCD is written as given
+    ]
+
+    def test_any_resolves_to_the_next_matching_minute_as_retail_does(self):
+        """BIOS-308. 0xFF = 'ignore this field': retail writes the chip the EARLIEST
+        day/hour/minute strictly after the current minute that matches the rest. This
+        image used to write day 0 (the chip's 'every day') and a raw 0xFF hour or minute,
+        which the chip never matches: such an alarm never rang."""
+        for clock, req, want in self.RETAIL_RESOLUTION:
+            with self.subTest(clock=clock, req=req):
+                self._set_clock(bytes.fromhex(clock))
+                day, hour, minute = bytes.fromhex(req)
+                self.assertEqual(self._alarmset(self.VECT_ALARMSET, day, hour, minute), SYS_SUCCESS)
+                self.assertEqual(self.m.read(0x000098, 3).hex(), want)
+                self.assertEqual(self.m.read(0x006C42, 4).hex(), want + "ff")
+
+    def test_the_alarm_reaches_int0_only_while_iimc_enables_the_pin(self):
+        """INT-028 (Toshiba, IIMC 7BH bit 2 I0IE): with I0IE = 0 the INT0 pin is a plain
+        port, and the alarm never becomes an interrupt. The retail BIOS writes IIMC = 04H
+        (six places, 0xFF109F...), so the hand-off leaves it there. The core used to
+        raise the alarm whatever IIMC said."""
+        self.assertEqual(self.m.read(0x00007B, 1)[0], 0x04, "hand-off: IIMC as the BIOS leaves it")
+        alarm = 1 << 10
+        for iimc, fires in ((0x00, False), (0x04, True)):
+            with self.subTest(iimc=iimc):
+                # 09:00 today or tomorrow: one ring, within the day simulated below
+                self.assertEqual(self._alarmset(self.VECT_ALARMSET, 0xFF, 0x09, 0x00), SYS_SUCCESS)
+                self.m.write(0x00007B, bytes([iimc]))
+                st = self.m.aux_state(); st.irq_pending &= ~alarm; self.m.set_aux_state(st)
+                self.m.rtc_advance(86400)                  # a whole day: 09:00 comes round
+                self.assertEqual(bool(self.m.aux_state().irq_pending & alarm), fires)
 
     def test_an_impossible_time_is_refused(self):
         for day, hour, minute in ((0x00, 0x07, 0x30),      # day 0 is not a day

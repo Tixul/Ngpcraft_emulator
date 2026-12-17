@@ -145,6 +145,7 @@ void store(Machine& m, ngpc_record_t* rec, uint32_t addr, uint32_t value, uint8_
             if (m.k1ge_console && ((a >= 0x008380 && a <= 0x0083DF) || a == 0x0087E2)) {
                 m.note_lost_write(a); continue;
             }
+            if (!m.io_store_filter(a, bytes[i])) continue;   /* MEM-805: ADREG read-only, status bits */
             m.mem[a] = bytes[i];
             if (m.bus_sim) m.bus_note(a, 1);
             /* VRAM-write wait (see Machine::vram_wait): the K2GE throttles CPU access to
@@ -162,8 +163,13 @@ void store(Machine& m, ngpc_record_t* rec, uint32_t addr, uint32_t value, uint8_
              * ⚠️ Notre `vram_wait = 9` par octet « collait » a la v3 uniquement parce
              * que la charge passe par `access_wait`, donc se fait absorber par le
              * recouvrement -- un ajustement A TRAVERS une couche absorbante. */
+            /* K2GE-225 (K2GE Tech Ref) : "palette access is always 0 WAIT, even while the
+             * display is being written". 0x8200-0x83FF used to pay vram_wait like VRAM --
+             * never measured (machine.hpp, k2ge_access_as_ram). The silicon model follows
+             * the doc; the legacy model is left as it was. */
             if (m.vram_wait && i == 0 && (!m.in_block_copy || m.block_pays_vram)
                 && a >= (m.k2ge_access_as_ram ? 0x8200u : 0x8000u) && a <= 0xBFFF
+                && !(m.k2ge_access_as_ram && a <= 0x83FF)
                 && !m.in_vblank()) {
                 if (m.bus_sim) m.bs_d += m.vram_wait; else m.access_wait += m.vram_wait;
             }
@@ -174,7 +180,7 @@ void store(Machine& m, ngpc_record_t* rec, uint32_t addr, uint32_t value, uint8_
         }
 
     /* The SOUND CPU's control registers are memory-mapped, and writing them is an
-     * ACTION, not a store: 0xB8 releases the Z80 from reset, 0xBA fires an NMI at
+     * ACTION, not a store: 0xB9 releases the Z80 from reset, 0xBA fires an NMI at
      * it. A plain byte in the address space would just sit there.
      *
      * ⚡ AND SO ARE THE DAC PORTS. 0xA2 / 0xA3 are the left and right converters: the

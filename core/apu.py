@@ -24,9 +24,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 
-# Logarithmic attenuation table, index 0 = full, 15 = silent.
-# volumes[i] = round(64 * 1.26 ** (15 - i) / 1.26 ** 15)
-VOLUMES: tuple[int, ...] = (64, 50, 39, 31, 24, 19, 15, 12, 9, 7, 5, 4, 3, 2, 1, 0)
+# Attenuation table, index 0 = full, 15 = silent. SNK: 2 dB per step (SND-006),
+# volumes[i] = round(256 * 10 ** (-i / 10)). Mirrors kApuVolumes in cpp/src/apu.hpp.
+# (Was base 64, 1.26 per step, rounded down: -36 dB at step 14 instead of -28.)
+VOLUMES: tuple[int, ...] = (256, 203, 162, 128, 102, 81, 64, 51, 41, 32, 26, 20, 16, 13, 10, 0)
 
 # Fixed noise divisor table selected by (data & 3) in {0, 1, 2}.
 NOISE_PERIODS: tuple[int, ...] = (0x100, 0x200, 0x400)
@@ -40,7 +41,7 @@ TAP_DISABLED = 16
 class Oscillator:
     """One of the four T6W28 oscillators (3 squares + 1 noise).
 
-    ``volume_left`` / ``volume_right`` are post-table amplitudes (0..64).
+    ``volume_left`` / ``volume_right`` are post-table amplitudes (0..256).
     ``phase`` is the square-wave phase bit (unused by the noise osc).
     """
 

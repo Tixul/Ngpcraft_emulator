@@ -225,7 +225,7 @@ class ApuState(Structure):
     ]
 
 
-AUX_STATE_VERSION = 1
+AUX_STATE_VERSION = 2   # 2: the volume fields hold the attenuation STEP (0..15)
 
 
 class AuxState(Structure):

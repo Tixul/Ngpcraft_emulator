@@ -345,6 +345,8 @@ def test_sc0buf_reads_the_receive_buffer_not_the_byte_we_transmitted():
 
     m = native.NativeMachine(_bare_rom())
     m.serial_set_enabled(True)
+    m.write(0x000020, bytes([0x80]))      # TRUN: prescaler on, it IS the baud clock (SIO-016)
+    m.write(0x000052, bytes([0x69]))      # SC0MOD as the BIOS leaves it: RXE on (SIO-011)
     m.write(0x0000B2, bytes([0x00]))      # our RTS low: ready to receive
     m.write(0x000050, bytes([0xA5]))      # a byte we transmitted, left in the I/O page
     m.serial_write_rx(bytes([0x00]))      # ...and a DIFFERENT byte arrives
@@ -364,6 +366,33 @@ def test_sc0buf_reads_the_receive_buffer_not_the_byte_we_transmitted():
     assert m.serial_state().rx_read_count == 0
 
 
+def test_a_frame_that_arrives_with_rxe_off_is_not_received():
+    """SIO-011 (Toshiba 3.11, SC0MOD<RXE>): with reception disabled the receive control
+    accepts no frame. Our RTS is low, so the peer sends and the byte crosses the wire,
+    but nothing reaches SC0BUF and INTRX0 stays down. The core used to take it anyway."""
+    from core import native
+
+    rom = bytearray(_bare_rom())
+    rom[0x40:0x42] = b"\x68\xFE"         # jr $ : the CPU spins, the cable runs
+    m = native.NativeMachine(bytes(rom))
+    m.reset(bios_handoff=True)            # the CPU runs the cart; TRUN = 80H: baud clock on (SIO-016)
+    m.serial_set_enabled(True)
+    m.write(0x000052, bytes([0x49]))      # SC0MOD: UART 8 bits, RXE = 0 (what COMINIT writes)
+    m.write(0x0000B2, bytes([0x00]))      # RTS low anyway
+    m.serial_write_rx(bytes([0x5A]))
+    for _ in range(200):
+        m.run(64, record=False)
+    assert m.serial_state().rx_pending == 0, "a receiver with RXE = 0 took the frame"
+    m.write(0x000052, bytes([0x69]))      # RXE = 1: the NEXT frame is received
+    m.serial_write_rx(bytes([0x3C]))
+    for _ in range(200):
+        m.run(64, record=False)
+        if m.serial_state().rx_pending:
+            break
+    assert m.serial_state().rx_pending == 1
+    assert m.read(0x50, 1)[0] == 0x3C
+
+
 def test_host_read_of_sc0buf_does_not_consume_the_received_byte():
     """⛔ The debugger, the rewind history, run-ahead and libretro's serialize all read
     memory from address 0, through SC0BUF. That read used to clear the "new data" flag
@@ -377,6 +406,8 @@ def test_host_read_of_sc0buf_does_not_consume_the_received_byte():
 
     m = native.NativeMachine(_bare_rom())
     m.serial_set_enabled(True)
+    m.write(0x000020, bytes([0x80]))      # TRUN: prescaler on, it IS the baud clock (SIO-016)
+    m.write(0x000052, bytes([0x69]))      # RXE on (SIO-011)
     m.write(0x0000B2, bytes([0x00]))
     m.serial_write_rx(bytes([0x5A]))
     for _ in range(200):

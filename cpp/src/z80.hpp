@@ -17,7 +17,8 @@
  *
  * THE PROTOCOL (observed, then confirmed in K1SoundSim):
  *
- *     0x00B8  <- 0x55     release the Z80 from reset     (doc: BASE+18B8h)
+ *     0x00B9  <- 0x55     release the Z80 from reset     (doc: BASE+18B8h, HIGH byte;
+ *                         0x00B8 = the sound chip -- see kZ80ResetRegister below)
  *     0x00BC  <- cmd      the dual-port comm register    (doc: BASE+18BCh)
  *     0x00BA  <- (any)    fire ONE NMI at the Z80        (doc: BASE+18BAh)
  *

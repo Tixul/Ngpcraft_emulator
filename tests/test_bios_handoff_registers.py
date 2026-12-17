@@ -144,6 +144,26 @@ class BiosHandoffSystemPageTests(unittest.TestCase):
             self.assertEqual(m.read(0x8102, 2), bytes([0x04, 0x07]))
             self.assertEqual(m.read(0x87F4, 1)[0], 0x80)
 
+    def test_the_k1ge_level_tables_and_the_reserved_ports(self) -> None:
+        """K1GE-015 / -012 / -013 (conformite/, 17/12). All 24 bytes 0x8100-0x8117 as
+        the console read them -- SC1PLT.1x (0x810D-F) and SC2PLT.1x (0x8115-7) keep
+        their initial 07, the hand-off used to leave them at 00 -- and the two reserved
+        K2GE cells 0x87E0 = 01, 0x87FE = 1F (console lines 87E0 / 87F8)."""
+        with native.NativeMachine(_rom_with_header()) as m:
+            m.reset(bios_handoff=True)
+            self.assertEqual(m.read(0x8100, 24), bytes.fromhex(
+                "0000040704070700" "0707070707070707" "0700000000070707"))
+            self.assertEqual(m.read(0x87E0, 1)[0], 0x01)
+            self.assertEqual(m.read(0x87FE, 1)[0], 0x1F)
+
+    def test_ledfrq_powers_up_at_0x80(self) -> None:
+        """K1GE-011: LEDFRQ (0x8402) resets to 0x80 = 1.3 s; it was left at 00."""
+        with native.NativeMachine(_rom_with_header()) as m:
+            m.reset(bios_handoff=False)
+            self.assertEqual(m.read(0x8400, 3), bytes([0xFF, 0x00, 0x80]))
+            self.assertEqual(m.read(0x8101, 3), b"\x07\x07\x07",
+                             "K1GE-015: the user level cells power up at 07")
+
     def test_6F92_and_6E86_follow_the_flash_card_type(self) -> None:
         with native.NativeMachine(_rom_with_header()) as m:
             m.reset(bios_handoff=True)

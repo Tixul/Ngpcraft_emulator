@@ -230,6 +230,61 @@ class ConsoleMeasuredTests(unittest.TestCase):
         for i, (reg, _, after00, after2) in enumerate(self._IORB):
             self.assertEqual((got[2 * i], got[2 * i + 1]), (after00, after2), f"registre {reg:02X}H")
 
+    # --- MEM-805 : 50H, 51H, 60H-67H, 6DH (même ROM, même relevé) ---------------
+    def test_status_and_result_registers_ignore_what_the_cpu_writes(self) -> None:
+        # Console : SC0BUF relit le tampon de RÉCEPTION quoi qu'on y écrive (12 12 12,
+        # câble débranché) ; SC0CR FF -> E3 (bits 4-2 d'erreur jamais écrits) ; ADREG
+        # inchangés après 00 puis FF ; ADMOD DB -> 1B (bits 7-6 d'état jamais écrits).
+        # Le cœur rendait l'octet écrit : 50H relisait FF, 51H FF, 60H FF, 6DH DB.
+        regs = [0x6D, 0x50, 0x51] + list(range(0x60, 0x68))         # 6DH d'abord : lire 61H efface EOCF
+        body = bytearray()
+        out = 0x5000
+        for i, reg in enumerate(regs):
+            for k, value in enumerate((0x00, 0xDB if reg == 0x6D else 0xFF)):
+                body += bytes([0xF1, reg, 0x00, 0x00, value])          # ld (reg),value
+                body += bytes([0xC1, reg, 0x00, 0x21])                 # ld A,(reg)
+                dst = out + 2 * i + k
+                body += bytes([0xF1, dst & 0xFF, dst >> 8, 0x41])      # ld (dst),A
+        body += b"\x68\xFE"                                           # jr $
+        with _machine(bytes(body), iff=7) as m:
+            m.write(0x60, bytes([0x7F, 0xA9, 0xFF, 0xF1, 0x3F, 0x4A, 0xBF, 0x1F]))
+            m.write(0x6D, bytes([0x80]))                               # EOCF : un résultat prêt
+            m.run(3 * 2 * len(regs) + 4)
+            got = m.read(out, 2 * len(regs))
+        want = {0x50: (0x00, 0x00), 0x51: (0x00, 0xE3), 0x6D: (0x80, 0x9B)}
+        adreg = [0x7F, 0xA9, 0xFF, 0xF1, 0x3F, 0x4A, 0xBF, 0x1F]
+        for i, reg in enumerate(regs):
+            exp = want.get(reg) or (adreg[reg - 0x60],) * 2
+            self.assertEqual((got[2 * i], got[2 * i + 1]), exp, f"registre {reg:02X}H")
+
+    # --- K2GE-225 : les palettes, « toujours 0 WAIT » (doc K2GE) --------------------
+    def _store_costs(self, targets: list[int]) -> list[int]:
+        body = bytearray(b"\x68\xFE")                                # jr $ (attente)
+        for a in targets:
+            body += bytes([0xF1, a & 0xFF, a >> 8, 0x41])             # ld (a),A
+        body += b"\x68\xFE"
+        with _machine(bytes(body), iff=7) as m:
+            for _ in range(200_000):
+                m.run(1, record=False)
+                if m.aux_state().scanline == 20:
+                    break
+            cpu = m.cpu()
+            cpu.pc = ENTRY + 2
+            m.set_cpu(cpu)
+            return [m.run(1, record=False)[0].total_cycles for _ in targets]
+
+    def test_a_palette_write_in_active_display_costs_what_a_ram_write_costs(self) -> None:
+        # Le cœur facturait vram_wait (4) aux palettes 0x8200-0x83FF comme à la VRAM,
+        # sans mesure ; la doc K2GE dit 0 attente. La VRAM (0xA000) garde son frein.
+        # Huit écritures de suite par cible, puis une en RAM : le frein d'une écriture
+        # se paie en partie à l'instruction suivante (recouvrement de la file).
+        def cost(a: int) -> int:
+            return sum(self._store_costs([0x5000] + [a] * 8 + [0x5000])[1:])
+        ram, pal, pal2, vram = cost(0x5000), cost(0x8200), cost(0x83FE), cost(0xA000)
+        self.assertEqual(pal, ram)
+        self.assertEqual(pal2, ram)
+        self.assertGreater(vram, ram)
+
     # --- INT-451 ----------------------------------------------------------------
     def _vint_line(self, wba_v: int, wsi_v: int) -> int:
         with _machine(b"\x68\xFE", iff=7) as m:                 # jr $, tout masqué

@@ -997,6 +997,7 @@ struct Machine {
 
     mutable bool    serial_rx_pending = false;
     bool            serial_rx_had_pending = false;
+    uint64_t        serial_rx_dropped_count = 0;   /* SIO-011: frames that arrived with RXE = 0 */
     mutable uint8_t serial_rx_byte = 0;
     int32_t  serial_rx_cycles = 0;
     /* --- waking the host when the cable moves (ngpc_set_serial_break) --------
@@ -1049,6 +1050,10 @@ struct Machine {
      * For the values every game does use this returns exactly kSerialByteCycles, so the
      * whole library is bit-identical; only configurations nobody selects change. */
     int32_t serial_byte_cycles() const;
+    /* SIO-016 / SIO-019: does SIOCLK tick at all? The baud generator (SC = 01) and
+     * timer 2's match (SC = 00) are both fed by the prescaler; with PRRUN = 0 -- or,
+     * for SC = 00, timer 2 stopped or on its (absent) pin -- no bit time ever ends. */
+    bool serial_clock_running() const;
 
     void serial_tick(uint32_t cycles);
 
@@ -1092,7 +1097,15 @@ struct Machine {
      * memory-mapped -- so they live here, while TRUN / TREG / TxxMOD are read out
      * of the I/O page, which is where software's writes land. */
     uint32_t timer_count[4] = {0, 0, 0, 0};
-    uint32_t timer_clock[4] = {0, 0, 0, 0};
+    /* TMR8-005 (Toshiba TMP95C061 3.8, SNK 8Bit.txt): ONE prescaler feeds the four
+     * timers, and its taps are outputs of the SAME counter. This is that counter, in
+     * CPU cycles since PRRUN last went to 1, kept modulo the slowest tap (phi-T256 =
+     * timer_base x 256), of which every other tap is an exact fraction. A timer started
+     * mid-way therefore counts on the NEXT COMMON EDGE of its tap -- not one whole
+     * period after its own start, which is what a private accumulator per timer gave
+     * (it was reset on every stop). PRRUN = 0 clears it (TMR8-004). Saved in the aux
+     * block's timer_clock[0]; timer_clock[1..3] are written 0. */
+    uint32_t prescaler_clock = 0;
     /* H-INT pulses the K2GE has produced and timer 0 (TI0, mode 00) has not yet
      * consumed. Raised by advance_raster ON THE RASTER'S OWN CLOCK -- see the
      * pulse schedule note there. This replaces a PRIVATE cycle accumulator whose
@@ -1125,6 +1138,36 @@ struct Machine {
      * interrupt per FULL period, i.e. one per two matches. Silicon: 976 INTT3 on the
      * main CPU against 485 interrupts taken by the Z80, over the same two seconds. */
     uint32_t to3_half_periods = 0;
+    /* TFF3, the flip-flop behind TO3: bit 0 of to3_half_periods IS its level.
+     * ⚖️ The Z80 is interrupted when it RISES -- MEASURED (hw_test_to3_z80, console,
+     * 2026-12-17, 6 passes alike): TFF3 set to 1, timer 3 started -> first Z80
+     * interrupt after TWO toggles (10 391 clocks, P = 5 120); TFF3 cleared to 0 ->
+     * after ONE (5 545). And a TFFCR "set" that lifts it from 0 wakes the Z80 at once,
+     * a "clear" never does. The core used to take the FALL (a convention, in no
+     * document): every game that inverts TFF3 at sound start-up was phased half a
+     * period wrong. See TMR8-210 in conformite/. */
+    void to3_toggle(uint32_t n) {
+        if (n == 0) return;
+        const uint32_t s = to3_half_periods & 1u;
+        const uint32_t rises = s ? n / 2u : (n + 1u) / 2u;
+        to3_half_periods = s ^ (n & 1u);
+        if (rises) z80.int_pending = true;
+    }
+    /* TMR8-016 / TMR8-210 (Toshiba 3.8, Fig. TFFCR; SNK 8Bit.txt p11): a write to
+     * TFFCR<FF3C> ACTS on the flip-flop at once, running timer or not -- 00 inverts
+     * it, 01 sets it, 10 clears it, 11 leaves it. 71 of the 83 commercial games write
+     * 0CH (invert) then FCH in their sound start-up, with timer 3 stopped. TFF1 has
+     * no consumer on this console (TO1 is wired to nothing the emulator models).
+     * Console (hw_test_to3_z80): the inversion acts with FF3IE off too (0CH from 1 =
+     * a clear), and of the writes only the one that RAISES TFF3 wakes the Z80. */
+    void tffcr_write(uint8_t v) {
+        switch ((v >> 6) & 3u) {
+            case 0: to3_toggle(1); break;
+            case 1: if (!(to3_half_periods & 1u)) { to3_half_periods = 1; z80.int_pending = true; } break;
+            case 2: to3_half_periods = 0; break;
+            default: break;
+        }
+    }
     /* ⚖️ MEASURED ON SILICON. 128. And an EAR had put it at 512 -- wrongly.
      *
      * This is the prescaler tap the timers' mode field selects, and everything
@@ -1690,8 +1733,9 @@ struct Machine {
      * Nous rendions 16 / 28 / 16 / 34 / 12 / 16 : `charge_data_access` excluait le K2GE
      * et les SFR, et `vram_wait` freinait aussi les ecritures de REGISTRES (0x8000+).
      * Arme : (1) le K2GE et les SFR paient `data_access_cycles` ; (2) `vram_wait` ne
-     * freine plus les registres de controle 0x8000-0x81FF -- palettes (0x8200+) et
-     * table des sprites (0x8800+) gardent l'etranglement, NON MESURES ; (3) une LECTURE
+     * freine plus les registres de controle 0x8000-0x81FF NI les palettes 0x8200-0x83FF
+     * (K2GE-225 : « toujours 0 WAIT », doc K2GE, 17/12/2026) -- 0x8400+ et la table des
+     * sprites (0x8800+) gardent l'etranglement, NON MESURES ; (3) une LECTURE
      * VRAM 0x9000-0xBFFF en affichage actif paie `vram_read_wait` en plus.
      * ⚠️ SFR : l'instruction `ld IZ,(0x20)` a un octet de moins que celle de la RAM ; le
      * silicium n'en tire aucun gain, nous si -- l'arme laisse 16 contre 20. Non resolu. */
@@ -1857,7 +1901,7 @@ struct Machine {
      * tell a fetch byte (inside [pc, pc+8)) from a data read and charge the right cost. */
     mutable uint32_t fetch_window = 0xFFFFFFFFu;
 
-    /* The SOUND CPU. It is held in reset until the main CPU writes 0x55 to 0xB8,
+    /* The SOUND CPU. It is held in reset until the main CPU writes 0x55 to 0xB9,
      * and it lives in the same flat address space -- its memory IS the shared
      * window at 0x7000. See z80.hpp. */
     Z80      z80;
@@ -2296,7 +2340,11 @@ struct Machine {
          * Fixed in the desktop tree 2026-08-02; carried into the libretro tree
          * 2026-08-03 when the two were reconciled. Condemning test:
          * `test_sc0buf_reads_the_receive_buffer_not_the_byte_we_transmitted`. */
-        if (a == 0x000050 && serial_link_enabled) {
+        /* ...CABLE OR NO CABLE (MEM-805, hw_test_io_readback v3, console 16/12/2026): with
+         * nothing plugged, 00 then FF written to 50H both read back 12 -- the receive
+         * buffer's old byte, never the one written. The `&& serial_link_enabled` that
+         * guarded this let an unplugged console read its own transmission back. */
+        if (a == 0x000050) {
             /* INT-033 / INT-651 (Toshiba p33): reading the receive buffer clears the
              * INTRX0 request flip-flop -- the only instruction that does. A host read
              * (ngpc_read_mem) restores irq_pending. */
@@ -2368,6 +2416,10 @@ struct Machine {
          * ⚠️ 0xB3 is NOT the cable detect, and that question is now closed: it does
          * not move when a peer appears. 0xB1 bit 2 is the detect line. */
         if (a == 0x0000B3) return uint8_t(mem[a] | 0x04);
+        /* 0xB2, the link port's RTS line: only bit 0 exists. Measured (link_port_probe,
+         * one console, no cable): FF written reads back 01 -- bits 1-7 read 0
+         * (PORT-104). The core used to give the written byte back. */
+        if (a == 0x0000B2) return uint8_t(mem[a] & 0x01);
 
         /* Serial control SC0CR (0x51): bit 7 reads 1 on silicon once ANY traffic has
          * crossed, and stays set -- measured 0x00 with a console that had never sent
@@ -2505,9 +2557,29 @@ struct Machine {
     /* Returns false when the write was DISCARDED (ROM / BIOS / unmapped).
      * A discarded write is still real information: it is what latches an AMD
      * flash command. The caller records it. */
+    /* ⚡ REGISTRES OU LE CPU N'ECRIT PAS TOUT (MEM-805, hw_test_io_readback v3, console
+     * 16/12/2026 : chaque registre ecrit 00 puis FF et relu, sous DI).
+     *  - ADREG0-3 (60H-67H) : LECTURE SEULE. Ecrire 00 puis FF les laisse inchanges
+     *    (FF A9 7F F1 3F 4A BF 1F). Seule la conversion les remplit (adc_tick).
+     *  - ADMOD (6DH) : bits 7-6 = EOCF / ADBF, des ETATS ; DB ecrit relit 1B. Le CPU
+     *    ne les pose ni ne les efface par une ecriture (la lecture de 61H.. efface EOCF).
+     *  - SC0CR (51H) : bits 4-2 = OERR / PERR / FERR, des ETATS ; FF ecrit relit E3.
+     * Le cœur ecrivait l'octet entier : un jeu qui ecrivait 60H ou posait EOCF a la main
+     * se relisait, la console non. Applique a TOUTE ecriture du bus (store du CPU,
+     * micro-DMA, ngpc_bus_write) ; l'hote (ngpc_write_mem, etats sauvegardes) passe a
+     * cote, comme pour la RAM. Renvoie false si l'octet n'atteint pas le registre. */
+    inline bool io_store_filter(uint32_t a, uint8_t& v) const {
+        if (a > 0x6D || a < 0x51) return true;
+        if (a >= 0x60 && a <= 0x67) return false;
+        if (a == 0x6D) v = uint8_t((v & 0x3F) | (mem[a] & 0xC0));
+        else if (a == 0x51) v = uint8_t((v & 0xE3) | (mem[a] & 0x1C));
+        return true;
+    }
+
     inline bool write8(uint32_t a, uint8_t v) {
         a &= kAddrMask;
         if (!region_writable(region_of(a))) return false;
+        if (!io_store_filter(a, v)) return true;
         mem[a] = v;
         note_write(a, v);
         return true;

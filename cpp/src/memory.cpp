@@ -30,9 +30,17 @@ static const uint8_t kIoPageReset[0x100] = {
     /* 0x20 */ 0x80,0xFF,0x01,0x90,0x03,0xB0,0x90,0x62, 0x05,0x00,0xFF,0xFF,0x0C,0x0C,0x4C,0x4C,
     /* 0x30 */ 0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00, 0x30,0x00,0x00,0xFF,0x20,0xFF,0x80,0x7F,
     /* 0x40 */ 0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00, 0x30,0x00,0xFF,0xFF,0x00,0x00,0x00,0xFF,
-    /* 0x50 */ 0x00,0x20,0x69,0x15,0x00,0x00,0x00,0x00, 0x00,0xFF,0x00,0x00,0xFF,0xFF,0xFF,0xFF,
+    /* SC0CR (51H) = A0H: what a console reads at cartridge entry (hw_test_entry_page,
+     * 16/12: "0050 12A06955"). PE = 1 -- the BIOS hands over a UART WITH PARITY, which
+     * is what makes an 8-bit frame 11 bits until COMINIT writes 00H (SIO-002) -- and
+     * bit 7 (RB8) already set. One reading, one console. */
+    /* 0x50 */ 0x00,0xA0,0x69,0x15,0x00,0x00,0x00,0x00, 0x00,0xFF,0x00,0x00,0xFF,0xFF,0xFF,0xFF,
     /* 0x60 */ 0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00, 0x17,0x17,0x03,0x03,0x02,0x00,0xF0,0x4E,
-    /* 0x70 */ 0x02,0x32,0x00,0x00,0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    /* 7BH IIMC = 04H: I0IE = 1, the INT0 pin (the RTC alarm) enabled, rising edge --
+     * what the retail BIOS writes, six times over (0xFF109F, 0xFF1836, 0xFF191B,
+     * 0xFF2052, 0xFF230D, 0xFF28B6). The chip's reset value, 00H, is in the cold-boot
+     * table below. The alarm is gated on this bit (INT-028). */
+    /* 0x70 */ 0x02,0x32,0x00,0x00,0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x04,0x00,0x00,0x00,0x00,
     /* 0x80 */ 0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
     /* 0x90 */ 0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
     /* 0xA0 */ 0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
@@ -342,6 +350,13 @@ void Machine::reset_memory(bool toshiba_reset) {
     mem[0x0083F0] = 0xFF;  /* default window colour (low)                    */
     mem[0x0083F1] = 0x0F;  /* default window colour (high)                   */
     mem[0x008400] = 0xFF;  /* LED on                                          */
+    mem[0x008402] = 0x80;  /* LEDFRQ: blink period 0x80 x 10.6 ms = 1.3 s (K1GE-011) */
+    /* K1GE compatible-mode level tables, the 18 user cells SPPLT/SC1PLT/SC2PLT .x1-.x3:
+     * initial value 07 (K1GE-015, K2GE doc table). The four "access forbidden" cells
+     * between them (0x8100, 0x8104, ...) are left alone; the hand-off sets all 24 to
+     * what the console reads after its BIOS. */
+    for (uint32_t base = 0x008100; base < 0x008118; base += 4)
+        for (uint32_t i = 1; i < 4; ++i) mem[base + i] = 0x07;
 
     /* Cartridge window. ERASED FLASH READS AS 0xFF -- the whole cart window is
      * flash, and any cell the ROM image does not cover is simply erased. Leaving
@@ -464,7 +479,11 @@ int32_t Machine::serial_byte_cycles() const {
     const unsigned sm = (sc0mod >> 2) & 0x3;
     if (sm == 0) return int32_t(kSerialByteCycles)
                       + int32_t(uint32_t(kSerialByteCycles) * serial_byte_extra_pct / 100u);
-    const int32_t bits = int32_t(sm + 8);       /* 01->9, 10->10, 11->11 */
+    int32_t bits = int32_t(sm + 8);             /* 01->9, 10->10, 11->11 */
+    /* SIO-002 (Toshiba 3.11, frame format): SC0CR<PE> = 1 adds a parity bit to the
+     * 7- and 8-bit frames (10 and 11 bits); the 9-bit frame has none. The BIOS's
+     * COMINIT writes SC0CR = 00H, so the frames every game sends are unchanged. */
+    if (sm != 3 && (mem[0x000051] & 0x20)) bits += 1;
 
     /* SC0MOD<SC1,SC0> picks what clocks the shift register. */
     const unsigned sc = sc0mod & 0x3;
@@ -479,21 +498,53 @@ int32_t Machine::serial_byte_cycles() const {
         cycles_per_bit = tap * div * 16;
     } else if (sc == 2) {
         cycles_per_bit = 2 * 16;                /* internal clock phi1 = fc/2, then /16 */
+    } else if (sc == 0) {
+        /* SIO-019 (Toshiba 3.11, Table 3.11 (2)): TO2TRG, timer 2's match signal,
+         * is SIOCLK -- 16 of them a bit. Taken from the core's own timer 2, the rate a
+         * game's INTT2 sees, and not from the datasheet's fc formula: the core's timer
+         * and baud scales disagree by design (TMR8-301). serial_clock_running() says
+         * when there is no timer 2 to take it from. */
+        const unsigned mode2 = mem[kT23modAddress] & 0x03;
+        const uint32_t taps[4] = {0, timer_base, timer_base * 4, timer_base * 16};
+        const uint32_t period = taps[mode2];
+        if (period == 0) return kSerialByteCycles;
+        const uint32_t limit = mem[kTreg2Address] ? uint32_t(mem[kTreg2Address]) : 0x100u;
+        cycles_per_bit = int32_t(period * limit * 16u);
     } else {
-        /* 00 = timer 2 match output, 11 = don't care. Nothing programs these on this
-         * console; keep the previous behaviour rather than invent a rate. */
+        /* 11 = SCLK0, an external clock (Toshiba 2003; "don't care" in 1996, SIO-801).
+         * Nothing on this console is known to drive it: keep the previous behaviour
+         * rather than invent a rate. */
         return kSerialByteCycles;
     }
     const int32_t base = bits * cycles_per_bit;
     return base + int32_t(uint32_t(base) * serial_byte_extra_pct / 100u);
 }
 
+bool Machine::serial_clock_running() const {
+    const uint8_t sc0mod = mem[0x000052];
+    if (((sc0mod >> 2) & 0x3) == 0) return true;   /* I/O interface mode: SIO-030 */
+    const unsigned sc = sc0mod & 0x3;
+    if (sc >= 2) return true;                      /* phi-1, or SCLK0: not the prescaler */
+    if (!(mem[kTrunAddress] & kTrunPrescaler)) return false;
+    if (sc == 0) {
+        if (!(mem[kTrunAddress] & 0x04)) return false;          /* timer 2 stopped */
+        if ((mem[kT23modAddress] & 0x03) == 0) return false;    /* timer 2 on TI2: no pin */
+    }
+    return true;
+}
+
 void Machine::serial_tick(uint32_t cycles) {
+    /* SIO-016 (Toshiba 3.11, "the prescaler must be running"; SNK 8Bit.txt: never
+     * stop it, serial transfers would suffer): no SIOCLK, no bit time ends -- nothing
+     * starts, nothing finishes, nothing is received. The byte in flight is FROZEN,
+     * not lost: it resumes with the clock. */
+    const bool clocked = serial_clock_running();
     if (!serial_link_enabled) {
         /* No cable, but the UART does not know that: a byte written to SC0BUF still
          * shifts out and still raises INTTX0. Only the wire is missing, so the byte is
          * dropped instead of queued. */
         if (!uart_runs_unplugged || !(serial_tx_busy || serial_tx_buf_full)) return;
+        if (!clocked) return;
         /* ⚠️ SAME ORDER AS THE CABLED PATH, and for the same reason: count the shift
          * register DOWN first, then load the buffer into whatever it freed. Loading
          * first leaves the register idle until the next instruction, which is a dead
@@ -554,7 +605,7 @@ void Machine::serial_tick(uint32_t cycles) {
      * instructions (for The Last Blade): at one relay per frame the peer's RTS pulse
      * fell between two samples and was never seen. So the finer relay did not break
      * CFC -- it exposed a transmitter that was always wrong. */
-    if (serial_tx_busy) {
+    if (serial_tx_busy && clocked) {
         const bool ctse       = (mem[0x000052] & 0x40) != 0;  /* SC0MOD<CTSE> */
         const bool cts_blocks = ctse && serial_cts_high;      /* peer not ready */
         if (serial_tx_shifting || !cts_blocks) {
@@ -585,7 +636,7 @@ void Machine::serial_tick(uint32_t cycles) {
      * gap on every single byte -- measured as 1200 short stalls a window. INTTX0
      * fires here, at the START of the byte's time on the wire, not at its end.
      * CTS gates the START of a byte, so it gates this transfer and nothing else. */
-    if (tx_irq_on_buffer_free && serial_tx_buf_full && !serial_tx_busy) {
+    if (clocked && tx_irq_on_buffer_free && serial_tx_buf_full && !serial_tx_busy) {
         const bool ctse = (mem[0x000052] & 0x40) != 0;
         if (!(ctse && serial_cts_high)) {
             serial_tx_byte     = serial_tx_buf_byte;
@@ -618,7 +669,7 @@ void Machine::serial_tick(uint32_t cycles) {
     const bool half_duplex_block = rx_blocked_by_tx && serial_tx_busy;
     const bool rx_slot_free = rx_double_buffered ? !serial_rx_shift_full
                                                  : !serial_rx_pending;
-    if (rx_slot_free && !serial_rx.empty() && !half_duplex_block
+    if (clocked && rx_slot_free && !serial_rx.empty() && !half_duplex_block
         && (mem[0x0000B2] & 0x01) == 0) {
         /* ⛔ THE RECEIVER CHARGES THE BYTE TIME A SECOND TIME, AND THAT IS A REAL
          * DEFECT -- but removing it ALONE makes the emulator LESS like hardware, so
@@ -670,7 +721,14 @@ void Machine::serial_tick(uint32_t cycles) {
             serial_rx.pop_front();
             serial_rx_had_pending = true;
             serial_rx_cycles = serial_byte_cycles();
-            if (rx_double_buffered && serial_rx_pending) {
+            /* SIO-011 (Toshiba 3.11, SC0MOD<RXE>): "the receive control does not accept
+             * a frame unless reception is enabled". The peer sent it (our RTS was low),
+             * it crossed the wire, and a receiver with RXE = 0 lets it go by: no
+             * SC0BUF, no INTRX0. The core used to take it anyway. The BIOS raises RXE
+             * and lowers RTS together (COMRECIVESTART), so its flow never sees this. */
+            if (!(mem[0x000052] & 0x20)) {
+                ++serial_rx_dropped_count;
+            } else if (rx_double_buffered && serial_rx_pending) {
                 /* SC0BUF still holds the previous byte: park this one in the shift
                  * register. It moves up, and interrupts, when the CPU reads. */
                 serial_rx_shift_byte = got;
@@ -719,8 +777,21 @@ void Machine::timer_tick(uint32_t cycles) {
     if (!(trun & kTrunPrescaler)) {
         /* PRRUN = 0 zero-clears and STOPS the prescaler, so no internal tap
          * produces anything. (SDK 8Bit.txt.) */
+        prescaler_clock = 0;
         return;
     }
+    /* TMR8-005: the one prescaler every tap is cut from. p0 -> p1 is this call's
+     * stretch of it; a tap of period P produces one edge per multiple of P crossed. */
+    const uint32_t prescaler_wrap = timer_base * 256u;
+    const uint64_t p0 = prescaler_wrap ? (prescaler_clock % prescaler_wrap) : 0;
+    const uint64_t p1 = p0 + cycles;
+    prescaler_clock = prescaler_wrap ? uint32_t(p1 % prescaler_wrap) : 0;
+    /* TFF3's source (TMR8-209, Table 3.8 (4)): FF3IE allows it to flip; FF3IS picks
+     * timer 2 (0) or timer 3 (1) -- in 8-bit mode only. In the 16-bit mode the pair's
+     * match drives it; PPG and PWM are not modelled and keep timer 3. */
+    const uint8_t tffcr = mem[0x000025];
+    const bool tff3_enabled = (tffcr & 0x20) != 0;
+    const bool tff3_from_timer2 = ((mem[kT23modAddress] >> 6) & 0x03) == 0 && !(tffcr & 0x10);
 
     const uint8_t t01mod = mem[kT01modAddress];
     const uint8_t t23mod = mem[kT23modAddress];
@@ -751,7 +822,6 @@ void Machine::timer_tick(uint32_t cycles) {
              * MicroDMA backdrop-colour gradient (table -> 0x8118) drifted and corrupted a
              * band of scanlines that swept the felt on a ~7-frame cycle. */
             timer_count[i] = 0;
-            timer_clock[i] = 0;
             continue;
         }
         const bool even = (i % 2) == 0;
@@ -774,9 +844,7 @@ void Machine::timer_tick(uint32_t cycles) {
             if (even) ticks = (i == 0) ? hblanks : 0u;
             else      ticks = cascade[i - 1];
         } else {
-            timer_clock[i] += cycles;
-            ticks = timer_clock[i] / period;
-            timer_clock[i] %= period;
+            ticks = uint32_t(p1 / period - p0 / period);
         }
         if (ticks == 0) continue;
 
@@ -800,10 +868,7 @@ void Machine::timer_tick(uint32_t cycles) {
                 while (unserviced && dma_open && micro_dma_service(kIrqVectorIndexIntT0 + hi))
                     --unserviced;
                 if (unserviced) irq_pending |= uint64_t(1) << (kIrqVectorIndexIntT0 + hi);
-                if (hi == 3) {                               /* TO3 toggles: see below */
-                    to3_half_periods += matches16;
-                    if (to3_half_periods >= 2u) { to3_half_periods &= 1u; z80.int_pending = true; }
-                }
+                if (hi == 3 && tff3_enabled) to3_toggle(matches16);   /* TO3: see below */
             }
             continue;
         }
@@ -865,13 +930,7 @@ void Machine::timer_tick(uint32_t cycles) {
              * Silicon says so (hw_calibration): the main CPU counts 976 INTT3 in two
              * seconds while the Z80 takes 485 interrupts -- exactly half. Asserting
              * on every match handed the sound driver twice its tempo. */
-            if (i == 3) {
-                to3_half_periods += matches;
-                if (to3_half_periods >= 2u) {      /* one full period of the square wave */
-                    to3_half_periods &= 1u;
-                    z80.int_pending = true;
-                }
-            }
+            if (tff3_enabled && i == (tff3_from_timer2 ? 2u : 3u)) to3_toggle(matches);
         }
     }
 }
@@ -1002,7 +1061,9 @@ void Machine::rtc_advance_seconds(uint32_t seconds) {
     for (uint32_t i = 0; i < seconds; ++i) {
         if (!rtc.enable) return;        /* a stopped clock does not run, wound or ticked */
         rtc_tick_one_second();
-        if (rtc_alarm_due()) irq_pending |= (1ull << kRtcAlarmVector);
+        /* INT-028 (Toshiba, IIMC 7BH bit 2 I0IE): with I0IE = 0 the pin is a plain
+         * port and the alarm never becomes INT0. The BIOS sets it (04H). */
+        if (rtc_alarm_due() && (mem[0x00007B] & 0x04)) irq_pending |= (1ull << kRtcAlarmVector);
     }
 }
 
@@ -1481,7 +1542,9 @@ bool Machine::micro_dma_service(unsigned vector_index) {
             for (uint8_t i = 0; i < size; ++i) {
                 const uint32_t a = (dst + i) & kAddrMask;
                 if (!region_writable(region_of(a))) continue;
-                mem[a] = uint8_t(value >> (8 * i));
+                uint8_t byte = uint8_t(value >> (8 * i));
+                if (!io_store_filter(a, byte)) continue;      /* MEM-805, as the CPU's store() */
+                mem[a] = byte;
                 /* ⚡ A DMA WRITE IS STILL A WRITE, AND IT IS THE ONE RASTER WORK IS MADE OF.
                  * The event log exists to answer "when in the frame did this register
                  * change", and the answer for a scroll split is almost never a CPU store:

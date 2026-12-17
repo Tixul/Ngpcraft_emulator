@@ -4,7 +4,7 @@ endif()
 
 file(READ "${INPUT}" BIOS_HEX HEX)
 file(SHA256 "${INPUT}" BIOS_SHA256)
-if(NOT BIOS_SHA256 STREQUAL "106903da4fbbbb974ef5cfce0355c51dbc36cc8f91a0443af212479d16ea4a20")
+if(NOT BIOS_SHA256 STREQUAL "2c46dd94ca722caf9a2e50627eef0ab583acc22bd9fc3ac3dd26966ea81a5f5e")
     message(FATAL_ERROR "The built-in HLE BIOS checksum is not the reviewed image")
 endif()
 string(LENGTH "${BIOS_HEX}" BIOS_HEX_LENGTH)

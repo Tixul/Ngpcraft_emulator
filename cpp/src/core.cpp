@@ -293,7 +293,8 @@ NGPC_API void ngpc_reset(ngpc_t* h, int reset_mode) {
     m->power_nmi_count = 0;
     m->adc_busy = false;
     m->adc_cycles_remaining = 0;
-    for (unsigned i = 0; i < 4; ++i) { m->timer_count[i] = 0; m->timer_clock[i] = 0; }
+    for (unsigned i = 0; i < 4; ++i) m->timer_count[i] = 0;
+    m->prescaler_clock = 0;
     m->ti0_pending_pulses = 0;
     /* ⛔ THESE TWO SURVIVED A RESET (found 2026-10-21 by the link-test robots). TO3's
      * flip-flop is what clocks the sound CPU's interrupt, so its PARITY decides on
@@ -305,7 +306,7 @@ NGPC_API void ngpc_reset(ngpc_t* h, int reset_mode) {
      * match). The timer flip-flops come out of RESET low on the TMP95C061. */
     m->to3_half_periods = 0;
     m->z80_int_ack = 0;
-    m->z80.running = false;      /* held in reset until the main CPU writes 0x55 to 0xB8 */
+    m->z80.running = false;      /* held in reset until the main CPU writes 0x55 to 0xB9 */
     m->z80.reset();
     m->z80_port_writes = 0;
     m->apu_writes = 0;
@@ -434,7 +435,10 @@ NGPC_API void ngpc_reset(ngpc_t* h, int reset_mode) {
             for (uint32_t i = 0; i < r.len; ++i)
                 m->mem[r.addr + i] = uint8_t(r.bytes[i]);
         /* Same console read, I/O and K2GE: 0xB2 = 01, 0xBC = FC (not FE); the K1GE level
-         * tables 0x8102-0x810B; 0x87F4 = 80.
+         * tables 0x8100-0x8117 (all 24, forbidden cells included: 0x8104 reads 04,
+         * 0x8108 / 0x8110 read 07; SC1PLT.1x / SC2PLT.1x keep their initial 07, which
+         * this hand-off used to leave at 00 -- K1GE-015); 0x87F4 = 80; 0x87E0 = 01
+         * (K1GE-012) and 0x87FE = 1F (K1GE-013, the reserved input port).
          * ⛔ NOT the window size 0x8004/0x8005, although the console read 00 there
          * and the real BIOS leaves 00: with WSI.V = 0, Vint (INT-451) fires on line 1 and
          * a VBlank request is already pending when the cart reads 0x71 (5C), where the
@@ -443,10 +447,15 @@ NGPC_API void ngpc_reset(ngpc_t* h, int reset_mode) {
         m->mem[0x0000B2] = 0x01;
         m->mem[0x0000BC] = 0xFC;
         {
-            static const uint8_t kLevels[10] = {0x04, 0x07, 0x00, 0x07, 0x07, 0x00, 0x00, 0x07, 0x07, 0x07};
-            for (uint32_t i = 0; i < 10; ++i) m->mem[0x008102 + i] = kLevels[i];
+            static const uint8_t kLevels[24] = {
+                0x00, 0x00, 0x04, 0x07, 0x04, 0x07, 0x07, 0x00,   /* 8100: console line */
+                0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07,   /* 8108 */
+                0x07, 0x00, 0x00, 0x00, 0x00, 0x07, 0x07, 0x07};  /* 8110 */
+            for (uint32_t i = 0; i < 24; ++i) m->mem[0x008100 + i] = kLevels[i];
         }
         m->mem[0x0087F4] = 0x80;
+        m->mem[0x0087E0] = 0x01;
+        m->mem[0x0087FE] = 0x1F;
         /* SR at entry = F840: the BIOS's last compare leaves Z set (console and real BIOS
          * agree; this hand-off left F800). */
         m->cpu.flags = uint8_t(m->cpu.flags | 0x40);
@@ -2630,7 +2639,7 @@ NGPC_API void ngpc_serial_set_enabled(ngpc_t* h, int on) {
     /* Counters are per-cable-session: plugging in starts a fresh reading, so the
      * debugger's totals answer "since this link came up", not "since power-on". */
     m.serial_tx_count = m.serial_wire_count = 0;
-    m.serial_rx_queued_count = m.serial_rx_read_count = 0;
+    m.serial_rx_queued_count = m.serial_rx_read_count = m.serial_rx_dropped_count = 0;
     m.serial_irq_tx_count = m.serial_irq_rx_count = 0;
     m.serial_cts_hold_ticks = m.serial_rts_hold_ticks = 0;
     m.serial_relay_count = 0;
@@ -2866,14 +2875,15 @@ NGPC_API void ngpc_get_aux_state(ngpc_t* h, ngpc_aux_state_t* out) {
     out->z80_executed     = z.executed;
 
     for (int i = 0; i < 3; ++i) {
-        out->square_vol_left[i]  = a.square[i].vol_left;
-        out->square_vol_right[i] = a.square[i].vol_right;
+        out->square_vol_left[i]  = a.square[i].att_left;    /* the STEP (v2) */
+        out->square_vol_right[i] = a.square[i].att_right;
         out->square_period[i]    = a.square[i].period;
-        out->square_phase[i]     = a.square[i].phase;
+        /* v2: bit 0 = the phase, bits 1.. = the half-wave's period (SND-008). */
+        out->square_phase[i]     = (a.square[i].phase & 1) | (a.square[i].cur_period << 1);
         out->square_counter[i]   = a.square[i].counter;
     }
-    out->noise_vol_left      = a.noise.vol_left;
-    out->noise_vol_right     = a.noise.vol_right;
+    out->noise_vol_left      = a.noise.att_left;          /* the STEP (v2) */
+    out->noise_vol_right     = a.noise.att_right;
     out->noise_shifter       = a.noise.shifter;
     out->noise_tap           = a.noise.tap;
     out->noise_period_select = a.noise.period_select;
@@ -2889,7 +2899,7 @@ NGPC_API void ngpc_get_aux_state(ngpc_t* h, ngpc_aux_state_t* out) {
 
     for (int i = 0; i < 4; ++i) {
         out->timer_count[i] = m->timer_count[i];
-        out->timer_clock[i] = m->timer_clock[i];
+        out->timer_clock[i] = (i == 0) ? m->prescaler_clock : 0u;   /* TMR8-005 */
     }
     out->to3_half_periods   = m->to3_half_periods;
     out->ti0_pending_pulses = m->ti0_pending_pulses;
@@ -2929,8 +2939,20 @@ NGPC_API int ngpc_set_aux_state(ngpc_t* h, const ngpc_aux_state_t* in) {
     /* A blob from another build is REFUSED, not half-applied: a savestate written by
      * an older core carries a different layout, and reading one field of it as
      * another is how a "restored" machine ends up quietly insane. */
-    if (in->version != NGPC_AUX_STATE_VERSION || in->size != sizeof(ngpc_aux_state_t))
+    /* Version 1 had the same layout; only the volume fields meant something else
+     * (the amplitude on the old base-64 table), so it is converted, not refused. */
+    if ((in->version != NGPC_AUX_STATE_VERSION && in->version != 1)
+        || in->size != sizeof(ngpc_aux_state_t))
         return -1;
+    const bool amplitudes_v1 = in->version == 1;
+    auto to_step = [amplitudes_v1](int32_t v) -> int {
+        if (amplitudes_v1) {
+            for (int s = 0; s < 16; ++s)
+                if (kApuVolumesBase64Old[s] == v) return s;
+            return kApuSilentStep;
+        }
+        return (v >= 0 && v <= 15) ? int(v) : kApuSilentStep;
+    };
 
     Machine* m = reinterpret_cast<Machine*>(h);
     Z80& z = m->z80;
@@ -2961,14 +2983,19 @@ NGPC_API int ngpc_set_aux_state(ngpc_t* h, const ngpc_aux_state_t* in) {
     m->z80_int_ack = in->z80_int_ack;
 
     for (int i = 0; i < 3; ++i) {
-        a.square[i].vol_left  = in->square_vol_left[i];
-        a.square[i].vol_right = in->square_vol_right[i];
+        a.square[i].att_left  = to_step(in->square_vol_left[i]);
+        a.square[i].att_right = to_step(in->square_vol_right[i]);
+        a.square[i].vol_left  = kApuVolumes[a.square[i].att_left];
+        a.square[i].vol_right = kApuVolumes[a.square[i].att_right];
         a.square[i].period    = in->square_period[i];
-        a.square[i].phase     = in->square_phase[i];
+        a.square[i].phase      = in->square_phase[i] & 1;
+        a.square[i].cur_period = amplitudes_v1 ? a.square[i].period : (in->square_phase[i] >> 1);
         a.square[i].counter   = in->square_counter[i];
     }
-    a.noise.vol_left      = in->noise_vol_left;
-    a.noise.vol_right     = in->noise_vol_right;
+    a.noise.att_left      = to_step(in->noise_vol_left);
+    a.noise.att_right     = to_step(in->noise_vol_right);
+    a.noise.vol_left      = kApuVolumes[a.noise.att_left];
+    a.noise.vol_right     = kApuVolumes[a.noise.att_right];
     a.noise.shifter       = in->noise_shifter;
     a.noise.tap           = in->noise_tap;
     a.noise.period_select = in->noise_period_select;
@@ -2986,9 +3013,9 @@ NGPC_API int ngpc_set_aux_state(ngpc_t* h, const ngpc_aux_state_t* in) {
 
     for (int i = 0; i < 4; ++i) {
         m->timer_count[i] = in->timer_count[i];
-        m->timer_clock[i] = in->timer_clock[i];
     }
     m->to3_half_periods   = in->to3_half_periods;
+    m->prescaler_clock    = in->timer_clock[0];   /* TMR8-005: the shared prescaler */
     m->ti0_pending_pulses = in->ti0_pending_pulses;
     m->irq_pending        = in->irq_pending;
     m->block_resume_pc = 0xFFFFFFFFu;   /* CPU-508: no LDIR half way through */
@@ -3165,7 +3192,7 @@ NGPC_API int ngpc_write_mem(ngpc_t* h, uint32_t addr, const uint8_t* in, uint32_
      * purpose: the debugger is allowed to patch ROM in its own image. Guest
      * writes go through store(), which does enforce it.
      *
-     * They do NOT bypass the sound CPU's control registers. Poking 0xB8 has to
+     * They do NOT bypass the sound CPU's control registers. Poking 0xB9 has to
      * release the Z80 exactly as the game's own write would -- those bytes are an
      * ACTION, not storage, and a debugger that could write them without the action
      * happening would be lying about the machine. */

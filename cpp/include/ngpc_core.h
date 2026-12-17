@@ -643,7 +643,11 @@ NGPC_API void ngpc_set_cpu(ngpc_t*, const ngpc_cpu_t* in);
  *
  * `version`/`size` are written by the getter and CHECKED by the setter: a blob from
  * a different build is REFUSED (-1), never half-applied. */
-#define NGPC_AUX_STATE_VERSION 1
+/* 2 (2026-12-17): square_vol_* / noise_vol_* hold the attenuation STEP (0..15), not
+ * the amplitude, and square_phase = phase (bit 0) | period of the half-wave in
+ * progress << 1 (a period written mid-wave waits for the next toggle). A version-1 blob (amplitude on the old base-64 table) is still
+ * ACCEPTED: the setter maps each amplitude back to its step. */
+#define NGPC_AUX_STATE_VERSION 2
 
 typedef struct {
     uint32_t version;             /* NGPC_AUX_STATE_VERSION            */
@@ -662,7 +666,7 @@ typedef struct {
     int32_t  z80_cycle_credit;    /* SIGNED: cycles owed, never forgiven */
     uint64_t z80_executed;
 
-    /* --- the T6W28's registers (apu.hpp) */
+    /* --- the T6W28's registers (apu.hpp). *_vol_* = attenuation STEP 0..15 (v2). */
     int32_t  square_vol_left[3];
     int32_t  square_vol_right[3];
     int32_t  square_period[3];

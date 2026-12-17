@@ -25,22 +25,30 @@ from core.apu import (
 class VolumeTableTest(unittest.TestCase):
     def test_curve_endpoints_and_length(self) -> None:
         self.assertEqual(len(VOLUMES), 16)
-        self.assertEqual(VOLUMES[0], 64)  # index 0 = full volume
+        self.assertEqual(VOLUMES[0], 256)  # index 0 = full volume
         self.assertEqual(VOLUMES[15], 0)  # index 15 = silent
         # strictly non-increasing logarithmic attenuation
         self.assertTrue(all(a >= b for a, b in zip(VOLUMES, VOLUMES[1:])))
+
+    def test_two_db_per_step_as_snk_documents(self) -> None:
+        """SND-006 (SNK sound technical manual): -2 dB per step, 15 = off. The old
+        base-64 table gave -36 dB at step 14 where the chip gives -28."""
+        import math
+        for i in range(15):
+            db = 20 * math.log10(VOLUMES[i] / VOLUMES[0])
+            self.assertAlmostEqual(db, -2.0 * i, delta=0.2, msg=f"step {i}: {db:.2f} dB")
 
 
 class RegisterInterfaceTest(unittest.TestCase):
     def test_left_volume_latch_sets_only_left(self) -> None:
         # latch: bit7=1, index=0 (bits 6:5=00), volume bit4=1, nibble=0 -> full
         state = write_left(reset_state(), 0x90)
-        self.assertEqual(state.squares[0].volume_left, 64)
+        self.assertEqual(state.squares[0].volume_left, 256)
         self.assertEqual(state.squares[0].volume_right, 0)
 
     def test_right_volume_latch_sets_only_right(self) -> None:
         state = write_right(reset_state(), 0x90)
-        self.assertEqual(state.squares[0].volume_right, 64)
+        self.assertEqual(state.squares[0].volume_right, 256)
         self.assertEqual(state.squares[0].volume_left, 0)
 
     def test_stereo_pan_same_channel(self) -> None:
@@ -48,7 +56,7 @@ class RegisterInterfaceTest(unittest.TestCase):
         state = reset_state()
         state = write_left(state, 0xB0 | 0x00)   # index 1, vol latch, nibble 0
         state = write_right(state, 0xB0 | 0x0F)  # index 1, vol latch, nibble 15
-        self.assertEqual(state.squares[1].volume_left, 64)
+        self.assertEqual(state.squares[1].volume_left, 256)
         self.assertEqual(state.squares[1].volume_right, 0)
 
     def test_channel_index_from_latch_bits(self) -> None:
@@ -113,9 +121,9 @@ class RunTest(unittest.TestCase):
         state = write_left(state, 0x02)          # period high -> 0x200
         _, samples = run_until(state, 0x200 * 4)
         lefts = {s[0] for s in samples}
-        # amplitude reaches both +64 and -64 as the phase toggles
-        self.assertIn(64, lefts)
-        self.assertIn(-64, lefts)
+        # amplitude reaches both +256 and -256 as the phase toggles
+        self.assertIn(256, lefts)
+        self.assertIn(-256, lefts)
 
     def test_run_zero_cycles_is_noop(self) -> None:
         state = write_left(reset_state(), 0x90)

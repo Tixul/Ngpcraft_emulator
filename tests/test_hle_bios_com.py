@@ -176,6 +176,62 @@ class ComRings(unittest.TestCase):
         self.assertEqual(self._call(wa=(V_SENDSTAT << 8))[2] & 0xFF, 3)
         self.assertEqual(self._call(wa=(V_RECVSTAT << 8))[2] & 0xFF, 7)
 
+    # --- the retail register contract (SIO-050 / SIO-051, conformite/, 17/12) ---
+    # Every expected value below was MEASURED on the retail bios.bin with this same
+    # harness (swi 1 path, so W enters as the vector * 4) before the HLE was changed.
+
+    def _call_regs(self, *, wa: int, bc: int = 0, hl: int = 0):
+        self._call(wa=wa, bc=bc, hl=hl)
+        st = self.m.cpu()
+        b3 = st.regs if st.rfp == 3 else st.banks[3]
+        return b3[XWA] & 0xFFFF, (b3[XBC] >> 8) & 0xFF, b3[XHL]
+
+    def test_send_status_raises_bit_8_when_the_ring_is_full(self):
+        """Retail 0xFF2D3A: W bit 0 = TX count >= 64, W's other bits untouched
+        (0x17 * 4 = 0x5C through swi 1). Measured: 0x5C00 idle, 0x5D40 full."""
+        self.assertEqual(self._call_regs(wa=(V_SENDSTAT << 8))[0], 0x5C00)
+        self.m.write(COM_TXCNT, bytes([64]))
+        self.assertEqual(self._call_regs(wa=(V_SENDSTAT << 8))[0], 0x5D40)
+
+    def test_recv_status_reports_then_clears_the_errors(self):
+        """Retail 0xFF2D4E: W = ((RXSTOP & 2) | ERR) >> 1, then ERR = 0. With the
+        flow flag up and framing+parity latched: RWA3 = 0x0705 (measured)."""
+        self.m.write(COM_RXSTOP, bytes([0xFF]))
+        self.m.write(COM_ERR, bytes([0x0C]))
+        self.m.write(COM_RXCNT, bytes([5]))
+        self.assertEqual(self._call_regs(wa=(V_RECVSTAT << 8))[0], 0x0705)
+        self.assertEqual(self.m.read(COM_ERR, 1)[0], 0, "the error flag must be cleared")
+        self.assertEqual(self._call_regs(wa=(V_RECVSTAT << 8))[0], 0x0105,
+                         "errors are reported once; the flow flag stays")
+
+    def test_a_block_send_advances_xhl3_past_what_it_queued(self):
+        self.m.write(BUF, bytes(range(5)))
+        self.assertEqual(self._call_regs(wa=(V_BUFSEND << 8), bc=5 << 8, hl=BUF),
+                         (0x0000, 0, BUF + 5))
+
+    def test_a_full_block_send_hands_back_the_first_unsent_byte(self):
+        """The SNK sample re-issues the call with the XHL3 it got back until RB3 = 0.
+        An unchanged pointer resent the START of the block. Retail: 0x24FF / 36 /
+        BUF + 64 (A = 0xFF, the refused byte not consumed)."""
+        payload = bytes(range(100))
+        self.m.write(BUF, payload)
+        wa, rb, hl = self._call_regs(wa=(V_BUFSEND << 8), bc=100 << 8, hl=BUF)
+        self.assertEqual((wa, rb, hl), (0x24FF, 36, BUF + 64))
+        # The peer drains the ring; the game resumes where it was told to.
+        self.m.write(COM_TXCNT, bytes([0]))
+        self.m.write(COM_TXRD, bytes([0]))
+        wa, rb, hl = self._call_regs(wa=(V_BUFSEND << 8), bc=rb << 8, hl=hl)
+        self.assertEqual((wa, rb, hl), (0x0000, 0, BUF + 100))
+        self.assertEqual(self.m.read(COM_TXRING, 36), payload[64:])
+
+    def test_a_block_get_advances_xhl3_and_says_empty(self):
+        """Retail: 16 asked, 5 there -> RWA3 = 0x0B01 (11 missing, COM_BUF_EMPTY),
+        XHL3 = BUF + 5, where the next byte will go."""
+        self.m.write(COM_RXRING, bytes(range(200, 205)))
+        self.m.write(COM_RXCNT, bytes([5]))
+        self.assertEqual(self._call_regs(wa=(V_BUFGET << 8), bc=16 << 8, hl=BUF),
+                         (0x0B01, 11, BUF + 5))
+
 
 if __name__ == "__main__":
     unittest.main()

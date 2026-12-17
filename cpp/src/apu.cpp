@@ -33,13 +33,14 @@ void Apu::write(uint8_t data, bool left) {
     const int index = (latch >> 5) & 3;
 
     if (latch & 0x10) {                                  /* volume */
-        const int amp = kApuVolumes[data & 0x0F];
+        const int step = data & 0x0F;
+        const int amp = kApuVolumes[step];
         if (index < 3) {
-            if (left) square[index].vol_left = amp;
-            else      square[index].vol_right = amp;
+            if (left) { square[index].att_left = step;  square[index].vol_left = amp; }
+            else      { square[index].att_right = step; square[index].vol_right = amp; }
         } else {
-            if (left) noise.vol_left = amp;
-            else      noise.vol_right = amp;
+            if (left) { noise.att_left = step;  noise.vol_left = amp; }
+            else      { noise.att_right = step; noise.vol_right = amp; }
         }
         return;
     }
@@ -99,11 +100,21 @@ void Apu::emit_sample() {
 
     for (int i = 0; i < 3; ++i) {
         Square& sq = square[i];
-        if (sq.period <= kMinAudiblePeriod || (!sq.vol_left && !sq.vol_right)) continue;
+        if (sq.period <= kMinAudiblePeriod || (!sq.vol_left && !sq.vol_right)) {
+            sq.cur_period = sq.period;   // silent: the next note starts on its own period
+            continue;
+        }
+        if (sq.cur_period <= kMinAudiblePeriod) sq.cur_period = sq.period;
         sq.counter += int(step);
-        const int toggles = sq.counter / sq.period;
-        sq.counter %= sq.period;
-        sq.phase ^= (toggles & 1);
+        /* ⚡ THE NEW PERIOD WAITS FOR THE EDGE (SND-008). This used to be
+         * `counter % period` against the register: a write mid-wave stretched or cut
+         * the half-wave already under way. The divider finishes it on the old value,
+         * then reloads. With period > 128 > step, this runs at most once. */
+        while (sq.counter >= sq.cur_period) {
+            sq.counter -= sq.cur_period;
+            sq.phase ^= 1;
+            sq.cur_period = sq.period;
+        }
         if (!(channel_mask & (1u << i))) continue;   // muted: advanced, but not mixed
         const int sign = sq.phase ? 1 : -1;
         left  += sign * sq.vol_left;
@@ -139,10 +150,10 @@ void Apu::emit_sample() {
         right += (int(dac_right) - kDacSilence) * kDacGain;
     }
 
-    /* Four channels at 64 each = +-256 worst case; scale to a comfortable
-     * headroom rather than clipping the one frame where they all align. */
-    const int16_t l = int16_t(std::clamp(left  * 64, -32768, 32767));
-    const int16_t r = int16_t(std::clamp(right * 64, -32768, 32767));
+    /* Four channels at 256 each = +-1024 worst case; x16 = the same output level
+     * as the old base-64 table at x64, so full volume did not get louder or quieter. */
+    const int16_t l = int16_t(std::clamp(left  * 16, -32768, 32767));
+    const int16_t r = int16_t(std::clamp(right * 16, -32768, 32767));
 
     if (produced - drained >= kRingFrames) {   /* the host fell behind */
         ++drained;                             /* drop the OLDEST, and COUNT it */

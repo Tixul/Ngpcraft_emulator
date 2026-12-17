@@ -31,6 +31,15 @@ class LinkPortInputTests(unittest.TestCase):
             m.write(0xB3, bytes([0x00]))
             self.assertEqual(m.read(0xB3, 1)[0], 0x04, "B3 : le bit 2 est une entrée, il relit 1")
 
+    def test_b2_keeps_only_its_rts_bit(self) -> None:
+        """PORT-104 (MES-DEVLOG, sonde link_port_probe) : FF écrit en B2 se relit 01."""
+        with native.NativeMachine(make_rom(b"\x68\xFE"), bios=HLE_BIOS.read_bytes()) as m:
+            m.reset(bios_handoff=True)
+            m.write(0xB2, bytes([0xFF]))
+            self.assertEqual(m.read(0xB2, 1)[0], 0x01)
+            m.write(0xB2, bytes([0xFE]))
+            self.assertEqual(m.read(0xB2, 1)[0], 0x00)
+
 
 if __name__ == "__main__":
     unittest.main()

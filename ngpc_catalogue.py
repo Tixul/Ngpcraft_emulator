@@ -87,10 +87,18 @@ class Game:
     description: str = ""
     added: str = ""
     images: list[str] = field(default_factory=list)   # https URLs, first = the card's
+    path: str = ""                  # the game's page on the site, from site_path(); "" = /<slug>/
 
     @property
     def page(self) -> str:
-        return f"{SITE}/games/about/?g={urllib.parse.quote(self.slug)}"
+        """The game's page, chosen the way the site's own tiles choose it (site_path).
+
+        It used to be /games/about/?g=<slug> for every game. That page only exists for
+        the site's SINGLE-PLAYER section: the games in catalog.json are leaderboard
+        games, whose page is /<slug>/ -- so every link landed on an empty "Game" page."""
+        if self.path and _path_ok(self.path):
+            return SITE + self.path
+        return f"{SITE}/{urllib.parse.quote(self.slug)}/"
 
     @property
     def mark(self) -> str:
@@ -142,6 +150,38 @@ class Patch:
 
 
 # ---- parsing the site's data (pure, testable) -----------------------------------------
+_PATH = re.compile(r"/(?:[A-Za-z0-9_-]+/)*(?:\?g=[A-Za-z0-9_-]{1,48})?")
+
+
+def _path_ok(path: str) -> bool:
+    return bool(_PATH.fullmatch(path)) and host_ok(SITE + path, LINK_HOSTS)
+
+
+def site_path(slug: str, fields: dict) -> str:
+    """Where the site itself sends a game's tile (games/index.html and index.html,
+    buildTile, read 2026-12-17):
+      * a single-player game (section "solo") opens /games/about/?g=<slug>, unless its
+        leaderboardPath points somewhere else on purpose (a /play/solo/ path is an old
+        form value and means "the about page" too);
+      * every other game opens its leaderboardPath, or /<slug>/ when there is none.
+    A path that is not a plain site path is ignored (somebody else's data)."""
+    stored = fields.get("leaderboardPath")
+    stored = stored if isinstance(stored, str) and _path_ok(stored) else ""
+    if fields.get("section") == "solo":
+        if not stored or stored.startswith("/play/solo/"):
+            return f"/games/about/?g={slug}"
+        return stored
+    return stored or f"/{slug}/"
+
+
+def apply_site_paths(games: list[Game], docs: list[tuple[str, dict]]) -> None:
+    """Give each catalogue game the page the site's `games` collection names for it."""
+    by_slug = dict(docs)
+    for g in games:
+        if g.slug in by_slug:
+            g.path = site_path(g.slug, by_slug[g.slug])
+
+
 def parse_catalog(doc) -> list[Game]:
     """`catalog.json` -> the games their authors listed. Anything malformed is dropped,
     one entry at a time: one bad row must not blank the page."""
@@ -289,7 +329,13 @@ def _fetch(url: str, limit: int, timeout: float = 10.0) -> bytes:
 
 
 def fetch_games(fetch=_fetch) -> list[Game]:
-    return parse_catalog(json.loads(fetch(CATALOG_URL, MAX_JSON).decode("utf-8")))
+    games = parse_catalog(json.loads(fetch(CATALOG_URL, MAX_JSON).decode("utf-8")))
+    try:
+        doc = json.loads(fetch(FIRESTORE + "games?pageSize=300", MAX_JSON).decode("utf-8"))
+        apply_site_paths(games, fs_documents(doc))
+    except Exception:  # noqa: BLE001 -- no collection: /<slug>/, right for leaderboard games
+        pass
+    return games
 
 
 def fetch_patch(patch: Patch, fetch=_fetch) -> bytes:

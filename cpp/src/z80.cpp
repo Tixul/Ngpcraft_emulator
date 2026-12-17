@@ -43,7 +43,7 @@ void Z80::reset() {
     trapped = false;
     trap_pc = trap_opcode = trap_prefix = 0;
     /* `running` is NOT cleared here: it is the main CPU that holds the Z80 in
-     * reset, through 0xB8, and a CPU reset must not release it. */
+     * reset, through 0xB9, and a CPU reset must not release it. */
 }
 
 /* --- the Z80's address space ----------------------------------------------
@@ -888,6 +888,8 @@ void io_action_write(Machine& m, uint32_t address, uint8_t value) {
         z80_control_write(m, address, value);
     } else if (address == kDacLeftRegister || address == kDacRightRegister) {
         m.apu.write_dac(value, address == kDacLeftRegister);
+    } else if (address == 0x000025) {
+        m.tffcr_write(value);        /* TFFCR<FF3C> acts on TFF3 (TMR8-016) */
     } else if (address == 0x000050 && (m.serial_link_enabled || m.uart_runs_unplugged)) {
         /* SC0BUF write == a byte to TRANSMIT on the link. Capture it; serial_tick
          * puts it on the wire after one baud-time and raises INTTX0. (mem[0x50]
@@ -903,14 +905,15 @@ void io_action_write(Machine& m, uint32_t address, uint8_t value) {
             m.serial_tx_byte = value;
             m.serial_tx_busy = true;
             m.serial_tx_shifting = false;  /* not on the wire yet: CTS may hold the START */
-            /* + ONE BIT: INTTX0 rises about one bit time AFTER the stop bit, not at it
-             * (console, ROM hw_test_conformite, 15/12: SC0BUF write -> INTTX0 =
-             * 3621..3665 clocks at 320 clocks/bit, 3200 for the 10-bit frame, ~140 of
-             * handler latency). The byte reaches the wire at the same moment; a
-             * single-buffer UART cannot start the next one any earlier anyway. */
-            const unsigned sm = (m.mem[0x000052] >> 2) & 0x3;
-            const int32_t frame = m.serial_byte_cycles();
-            m.serial_tx_cycles = frame + frame / int32_t(sm ? sm + 8 : 10);
+            /* INTTX0 at the END OF THE FRAME (console, ROM hw_test_conformite, 15/12:
+             * SC0BUF write -> INTTX0 = 3621..3665 clocks, ~140 of them handler latency).
+             * That ROM never writes SC0CR, and the BIOS hands the cartridge SC0CR = A0H
+             * -- PARITY ON (hw_test_entry_page, console 16/12: "0050 12A06955") -- so
+             * its frame is 11 bits, 3520 clocks at 320 a bit: the measurement exactly.
+             * It used to be read as a 10-bit frame "plus one bit", an extra bit every
+             * parity-less game (COMINIT writes SC0CR = 00H) then paid too. The parity
+             * bit is in serial_byte_cycles() now (SIO-002). */
+            m.serial_tx_cycles = m.serial_byte_cycles();
         }
         ++m.serial_tx_count;      /* debugger: the game IS talking, even if held */
     }

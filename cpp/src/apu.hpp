@@ -54,8 +54,18 @@ namespace ngpc {
 constexpr uint32_t kApuClockHz    = 3072000;   /* = main clock / 2 */
 constexpr uint32_t kAudioSampleHz = 44100;
 
-/* Logarithmic attenuation, index 0 = full, 15 = silent. Mirrors core/apu.py. */
-constexpr int kApuVolumes[16] = {64, 50, 39, 31, 24, 19, 15, 12, 9, 7, 5, 4, 3, 2, 1, 0};
+/* Attenuation step -> amplitude, index 0 = full, 15 = silent. Mirrors core/apu.py.
+ * SNK's sound technical manual (SND-006): 2 dB PER STEP, 15 = off. So step i is
+ * 256 * 10^(-i/10), rounded: every step lands within 0.2 dB of -2i dB.
+ * ⛔ The old table (base 64, 1.26 per step, rounded DOWN) was 2 dB/step at the top
+ * only: -22 / -30 / -36 dB at steps 10 / 13 / 14 where the chip gives -20 / -26 / -28,
+ * because a base of 64 has no room for the quiet end. Hence base 256, and the DAC
+ * gain and the output scale below moved with it (same full scale as before).
+ * kApuVolumesBase64Old is kept ONLY to read savestates written before the change
+ * (ngpc_set_aux_state, aux version 1 stored the amplitude, not the step). */
+constexpr int kApuVolumes[16] = {256, 203, 162, 128, 102, 81, 64, 51, 41, 32, 26, 20, 16, 13, 10, 0};
+constexpr int kApuVolumesBase64Old[16] = {64, 50, 39, 31, 24, 19, 15, 12, 9, 7, 5, 4, 3, 2, 1, 0};
+constexpr int kApuSilentStep = 15;
 constexpr int kNoisePeriods[3] = {0x100, 0x200, 0x400};
 constexpr int kTapWhite    = 13;
 constexpr int kTapDisabled = 16;
@@ -65,11 +75,21 @@ constexpr int kTapDisabled = 16;
 constexpr int kMinAudiblePeriod = 128;
 
 struct Square {
+    /* The attenuation STEP (0..15) is the state; vol_* is its amplitude, derived
+     * through kApuVolumes on every write and every state load. Savestates keep
+     * the STEP: an amplitude means nothing once the table changes. */
+    int att_left  = kApuSilentStep;
+    int att_right = kApuSilentStep;
     int vol_left  = 0;
     int vol_right = 0;
     int period    = 0;   /* 14 bits, ALREADY multiplied by 16 (see the latch) */
     int phase     = 0;
     int counter   = 0;
+    /* The period of the HALF-WAVE IN PROGRESS (SND-008). The chip's divider is
+     * reloaded from the register only when it runs out: a period written mid-wave
+     * takes effect at the NEXT toggle, the current half-wave ends on the old value.
+     * Savestates carry it in the high bits of square_phase (aux version 2). */
+    int cur_period = 0;
 };
 
 struct Noise {
@@ -77,6 +97,8 @@ struct Noise {
     int tap           = kTapWhite;
     int period_select = 0;      /* 0..2 -> kNoisePeriods, 3 -> period_extra */
     int period_extra  = 0;
+    int att_left      = kApuSilentStep;   /* the state, as in Square */
+    int att_right     = kApuSilentStep;
     int vol_left      = 0;
     int vol_right     = 0;
     int counter       = 0;
@@ -86,15 +108,15 @@ struct Noise {
  *
  * The two feed the same amplifier, and nothing in the SDK states their relative gain.
  * The DAC is an 8-bit converter: 256 codes centred on 0x80, so a swing of +/-128 codes.
- * The chip's own full scale here is four channels at kApuVolumes[0] = 4 x 64 = 256.
- * A gain of 2 puts the DAC's full swing at +/-256 -- exactly the chip's full scale,
+ * The chip's own full scale here is four channels at kApuVolumes[0] = 4 x 256 = 1024.
+ * A gain of 8 puts the DAC's full swing at +/-1024 -- exactly the chip's full scale,
  * which is the only ratio that is not an arbitrary choice.
  *
  * ⚠️ UNSOURCED, AND FLAGGED AS SUCH. The ratio above is derived, not measured: it is
  * the one value that makes the DAC's full swing land on the chip's own full scale
  * rather than being picked to taste. The true analogue ratio needs a hardware capture,
  * and this project's own rule is that a constant set by ear is a constant set wrong. */
-constexpr int kDacGain = 2;
+constexpr int kDacGain = 8;   /* was 2 with the base-64 volume table: same ratio */
 constexpr int kDacSilence = 0x80;   /* unsigned 8-bit PCM: mid-scale is silence */
 
 struct Apu {
