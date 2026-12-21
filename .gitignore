@@ -69,6 +69,7 @@ system_ram.bin
 # Review of PRs 31-33 + console measurements of memory-access costs (to act on later).
 /CALAGE_ACCES_ET_PR_31_32_33.md
 /BOUTIQUE_STUDY.md
+/SCORES_STUDY.md
 # Conformity register: working notes that quote the SNK documents; kept local
 /conformite/
 /core_copies.local.txt
