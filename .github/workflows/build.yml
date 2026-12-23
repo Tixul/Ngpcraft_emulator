@@ -6,8 +6,8 @@
 # CMake, install the Python deps, run the tests, then package with PyInstaller.
 #
 # Triggers:
-#   * push of a tag like v2.1  -> builds AND attaches the three artefacts to a
-#     GitHub Release
+#   * push of a tag like v2.1  -> builds AND attaches the three artefacts, plus the
+#     Nintendo Switch homebrew (ngpcraft.nro, job `switch`), to a GitHub Release
 #   * push to main             -> the same build and tests, NO release. A breakage
 #     shows up on the push, not on release day: tag only a commit whose build is green.
 #   * the "Run workflow" button -> builds and uploads artefacts you can download
@@ -187,11 +187,36 @@ jobs:
           if-no-files-found: error
           retention-days: 14      # every push to main uploads too; keep the storage small
 
-  # On a tag, gather the three archives into one GitHub Release. `merge-multiple`
-  # drops them all straight into artifacts/ (no per-artifact subfolders), so the
-  # release attaches exactly the three files and nothing else.
+  # The Nintendo Switch homebrew (switch/README.md): devkitPro's own image already
+  # holds the Switch toolchain and libnx; the SDL2 libraries come from its pacman.
+  # Same core sources as the other builds, so it runs on every push too.
+  switch:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkita64:latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the Switch SDL2 libraries
+        run: dkp-pacman -Syu --noconfirm --needed switch-sdl2 switch-sdl2_ttf switch-sdl2_image
+
+      - name: Build ngpcraft.nro
+        run: |
+          cmake -S switch -B switch/build -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake"
+          cmake --build switch/build -j 2
+
+      - name: Upload the build
+        uses: actions/upload-artifact@v4
+        with:
+          name: ngpcraft.nro
+          path: switch/build/ngpcraft.nro
+          if-no-files-found: error
+          retention-days: 14
+
+  # On a tag, gather the three archives and the Switch .nro into one GitHub Release.
+  # `merge-multiple` drops them all straight into artifacts/ (no per-artifact
+  # subfolders), so the release attaches exactly those four files and nothing else.
   release:
-    needs: build
+    needs: [build, switch]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:

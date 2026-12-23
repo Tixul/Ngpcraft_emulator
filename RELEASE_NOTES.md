@@ -1,7 +1,30 @@
 # NgpCraft Emulator - what's new since v4.0.1
 
-A short update: more fixes checked on a real Neo Geo Pocket Color, mostly sound and link
-cable, and a fix for the Homebrew page.
+More fixes checked on a real Neo Geo Pocket Color, mostly sound and link cable, a fix for
+the Homebrew page, and a new version for the Nintendo Switch.
+
+## New: Nintendo Switch version
+
+`ngpcraft.nro` is a homebrew application for a Switch running custom firmware. It does not
+need RetroArch. Copy it to `sdmc:/switch/` and your games to `sdmc:/switch/ngpcraft/roms/`,
+then start it from the Homebrew Menu.
+
+- **The same emulation** as the other versions: the same core, timing and clean-room BIOS.
+  Saves and save states work as in the RetroArch core.
+- **An interface like the desktop's**: a library with covers rendered from each game,
+  favourites, sorting, play time and a Resume page.
+- **Your official BIOS**, picked anywhere on the SD card whatever its file name, with a full
+  boot through the BIOS. As on the console, one coin cell keeps the BIOS settings and the
+  clock for every game.
+- **Every button can be changed**, one at a time or all in a row. Rewind (20 seconds),
+  fast-forward (×2 to ×8), save state and load state can go on any button. Loading a state
+  asks first.
+- **The desktop's screen filters** (scanlines, LCD grid, CRT) and colour profiles.
+- **Link cable over the network**, with another Switch or with the PC version.
+- **Six languages**: French, English, Japanese, Portuguese, Simplified and Traditional
+  Chinese. It follows the Switch's language.
+
+Details are in [switch/README.md](switch/README.md).
 
 ## Fixes
 
@@ -33,5 +56,5 @@ cable, and a fix for the Homebrew page.
   say so.
 - **Save states** made with v4.0.1 still load. The sound volume is converted, and the
   timers may resume a fraction of a beat apart.
-- **Android and RetroArch** get the same emulation fixes. The Homebrew page is desktop
+- **Android, RetroArch and the Switch** get the same emulation fixes. The Homebrew page is desktop
   only.
