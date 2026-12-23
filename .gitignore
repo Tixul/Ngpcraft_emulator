@@ -73,3 +73,5 @@ system_ram.bin
 # Conformity register: working notes that quote the SNK documents; kept local
 /conformite/
 /core_copies.local.txt
+# Switch homebrew build output (switch/CMakeLists.txt)
+/switch/build/

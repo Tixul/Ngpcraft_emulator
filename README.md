@@ -31,8 +31,20 @@ line counter. Each correction comes with a test that fails on the old behaviour
 | Desktop | Python/Qt application described below; standalone builds in [Releases](https://github.com/Tixul/Ngpcraft_emulator/releases). |
 | Libretro 0.4 | [RetroArch core](libretro/README.md), with sources and a [Windows x64 prebuilt](libretro/prebuilt/windows-x86_64/). Compiles the same `cpp/` sources and `hle_bios/` firmware as the desktop. Supports **RetroAchievements** (existing Neo Geo Pocket sets) and cheats. |
 | Android 1.3 | [Native Android application](android/README.md), Android 7.0+, universal signed APK. Can be launched from frontends such as ES-DE and Daijishō. Prepared for manual publication in Releases. |
+| Nintendo Switch 0.1 | [Native homebrew application](switch/README.md) (`.nro`) for a Switch running custom firmware, **without RetroArch**. Built from source with devkitPro; see [switch/README.md](switch/README.md). |
 
 Android sources are maintained separately; this repository contains its installation notes, while APKs are distributed as release assets. Android and Libretro use the same emulation core and clean-room HLE BIOS as the desktop.
+
+**Nintendo Switch.** The Switch version is a small SDL2 + libnx shell that compiles the libretro core's source (`libretro/libretro/libretro.cpp`) directly. Saves, save states, hardware timing and the link cable therefore behave as in the libretro core. Its interface follows the desktop's: the same dark theme, a library with auto-rendered covers, favourites and sorting, a Resume page and a Settings page. It also has:
+
+- your official BIOS, picked anywhere on the SD card whatever its file name, with a full boot through the BIOS. The clean-room HLE BIOS is used when there is none.
+- one coin cell shared by every game, as on the desktop: the BIOS settings are kept, and the clock keeps running while the Switch is off.
+- every button can be remapped, one by one or in a guided sequence: rewind (20 seconds), fast-forward (×2 to ×8), and save and load state. Loading a state asks for confirmation first.
+- the desktop's screen filters and colour profiles.
+- the link cable over the network, compatible with the PC version.
+- the desktop's six interface languages, following the Switch's system language.
+
+Games go in `sdmc:/switch/ngpcraft/roms/`. Installation, the SD card layout and build steps are in [switch/README.md](switch/README.md).
 
 **Android and frontends.** Since 1.3 the app is `io.github.tixul.ngpcraft`, and frontends launch `io.github.tixul.ngpcraft/.MainActivity`. It accepts the game as a `content://` URI or a path, with or without `android.intent.action.VIEW`, or as the RetroArch-style `ROM` extra. Quitting the game returns to the frontend. A plain path is read through the ROM folder chosen in the app, which does not ask for access to all files. Ready-made commands for Daijishō and ES-DE are in [android/README.md](android/README.md#launching-from-a-frontend-es-de-daijishō).
 
