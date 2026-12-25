@@ -288,6 +288,8 @@ NGPC_API void ngpc_reset(ngpc_t* h, int reset_mode) {
         }
     }
     m->scanline = m->frame_count = m->cycle_residue = 0;
+    m->k2ge_unpack(0);
+    m->over_frames = m->over_lines = m->over_worst = m->over_frame = 0;
     m->irq_pending = 0;
     m->block_resume_pc = 0xFFFFFFFFu;   /* CPU-508: no LDIR half way through */
     m->power_nmi_count = 0;
@@ -499,6 +501,7 @@ NGPC_API void ngpc_reset(ngpc_t* h, int reset_mode) {
  * while bit 7 of its control register (0x8000) is set. */
 static void advance_raster(ngpc::Machine& m, uint16_t cycles) {
     using namespace ngpc;
+    if (m.pal_pending_n) m.flush_palette_writes(cycles);   /* couleurs changees en milieu de ligne */
     m.cycle_residue += cycles;
     while (m.cycle_residue >= kCyclesPerScanline) {
         m.cycle_residue -= kCyclesPerScanline;
@@ -509,6 +512,7 @@ static void advance_raster(ngpc::Machine& m, uint16_t cycles) {
          * screen legitimately shows older data than the bottom. Composing the whole frame
          * from the final snapshot tears a band through the tilemap. See render.cpp. */
         m.render_scanline(m.scanline);
+        m.k2ge_line_end();              /* C.OVR : la ligne suivante paie ce qui a ete vole ici */
 
         const bool was_vblank = m.in_vblank();
         if (++m.scanline >= kScanlinesPerFrame) { m.scanline = 0; ++m.frame_count; }
@@ -580,7 +584,9 @@ static void advance_raster(ngpc::Machine& m, uint16_t cycles) {
          * hw_calibration count of 199 lines is unchanged). Internal users of the
          * line (render, latches, tests on aux_state().scanline) keep m.scanline. */
         m.mem[kK2geRasterAddress] = uint8_t((m.scanline + 1) % kScanlinesPerFrame);
-        m.mem[kK2geStatusAddress] = m.in_vblank() ? 0x40 : 0x00;   // BLNK
+        if (m.scanline == 0) m.char_over = false;    /* « cleared at the end of VBlank » */
+        m.mem[kK2geStatusAddress] = uint8_t((m.in_vblank() ? 0x40 : 0x00)      // BLNK
+                                          | (m.char_over ? 0x80 : 0x00));      // C.OVR
 
         /* Freeze the display registers this line will be drawn with. A write made
          * DURING a line takes effect on the next one (Tech Ref caution on 0x8030 and
@@ -930,7 +936,7 @@ NGPC_API int ngpc_run(ngpc_t* h, uint32_t max_instrs,
         if (m->coverage_on) m->note_exec(pc_before);
         const uint32_t sp_before = m->callstack_on ? m->cpu.regs[7] : 0u;
         m->fetch_window = pc_before;   // fetch bytes read in read8() get the cheap cart cost
-        m->bs_active = m->bus_sim; m->bs_d = 0; m->bs_last = 0xFFFFFFFFu;
+        m->bs_active = m->bus_sim; m->bs_d = 0; m->bs_dr = m->bs_dw = 0; m->bs_last = 0xFFFFFFFFu;
         const uint8_t st = ngpc::step(*m, rec);
         if (m->callstack_on) m->note_control_flow(pc_before, sp_before);
 
@@ -1059,7 +1065,7 @@ NGPC_API int ngpc_run(ngpc_t* h, uint32_t max_instrs,
                  * the classic starve: report it, and keep idling unless gated. */
                 if (m->watchdog_tick(step_cy)
                     && note_watchdog(*m, s, halt_pc)) { wd_stop = true; break; }
-                if (m->irq_pending && deliver_irq(*m)) {
+                if ((m->irq_pending || m->dma_cost_cycles) && deliver_irq(*m)) {
                     ++s.irq_deliveries;
                     woke = true;
                     if (account_irq_entry(*m, s, halt_pc)) wd_stop = true;
@@ -1112,6 +1118,7 @@ NGPC_API int ngpc_run(ngpc_t* h, uint32_t max_instrs,
             m->data_wait_cycles = 0;
             m->bs_d = 0;
             m->bs_active = false;
+            m->bs_store = m->bs_long = m->bs_prev_push = false;
             if (m->block_drains_queue) {
                 if (m->bus_sim) m->bus_flush();
                 m->q_sixteenths = 0;
@@ -1158,13 +1165,22 @@ NGPC_API int ngpc_run(ngpc_t* h, uint32_t max_instrs,
                 (rec->raw[0] == 0xC7 || rec->raw[0] == 0xD7 || rec->raw[0] == 0xE7))
                 e += int32_t(m->prefix_ext_states * m->base_scale);
             const int32_t d = m->cycles_already_measured ? 0 : int32_t(m->bs_d);
+            /* Voir kBusStore dans machine.hpp. */
+            const uint8_t op0 = rec->raw_len ? rec->raw[0] : 0;
+            if (m->bs_store || m->bs_long) e = ngpc::Machine::kBusStore;
+            if ((op0 >> 4) == 7) e += ngpc::Machine::kBusJrlExtra;
+            const bool push_short = op0 >= 0x28 && op0 <= 0x2F;
+            if (push_short && m->bs_prev_push && !ngpc::Machine::bus_is_ram(pc_before))
+                e += ngpc::Machine::kBusPushChain;
+            m->bs_prev_push = push_short;
             m->dbg_q_in = m->bs_q * 100 + m->bs_inf_left; m->dbg_q_bytes = uint32_t(e); m->dbg_aw = uint32_t(d);
             /* ⚡ Un JP/CALL inconditionnel (1A..1D) redirige le bus MEME vers
-             * l'instruction suivante : mesure console, jp #24 vers la suivante = 20 cy. */
-            const bool jump_op = rec->raw_len &&
-                (rec->raw[0] == 0x1A || rec->raw[0] == 0x1B || rec->raw[0] == 0x1C || rec->raw[0] == 0x1D);
+             * l'instruction suivante : mesure console, jp #24 vers la suivante = 20 cy.
+             * JR et JRL inconditionnels aussi (vitesse_acces_2 : 12 clocks en cartouche). */
+            const bool jump_op = (op0 >= 0x1A && op0 <= 0x1D) || op0 == 0x68 || op0 == 0x78;
             const int32_t T = m->bus_settle(pc_before, int32_t(rec->raw_len), e, d,
-                                            branch_taken || jump_op, m->cpu.pc);
+                                            branch_taken || jump_op, m->cpu.pc, op0);
+            m->bs_store = m->bs_long = false;
             m->dbg_stall = uint32_t(T);
             if (m->block_drains_queue && m->block_transfer_ran) m->bus_flush();
             m->bs_d = 0;
@@ -1345,8 +1361,12 @@ settled:
         m->apu.tick(rec->cycles);
         if (m->watchdog_tick(rec->cycles) && note_watchdog(*m, s, pc_before)) break;
 
-        /* ...and so does interrupt delivery, BETWEEN instructions. */
-        if (m->irq_pending && deliver_irq(*m)) {
+        /* ...and so does interrupt delivery, BETWEEN instructions.
+         * `dma_cost_cycles` opens the door too: deliver_irq is where the bus time of a
+         * micro-DMA transfer is paid. Waiting for a pending interrupt let a raster
+         * table run free down the whole picture, then charged every transfer in ONE
+         * lump at the VBlank (13 lines at once, seen 2026-12-25 with ROM 51). */
+        if ((m->irq_pending || m->dma_cost_cycles) && deliver_irq(*m)) {
             ++s.irq_deliveries;
             /* ⚠️ SCALED LIKE EVERY OTHER COST. kIrqDeliveryCycles is 18 STATES
              * (datasheet 3.3.1, confirmed by Appendix B table (11)), so if the
@@ -2572,6 +2592,12 @@ NGPC_API void ngpc_set_k1ge_console(ngpc_t* h, int on) {
     reinterpret_cast<Machine*>(h)->k1ge_console = (on != 0);
 }
 
+NGPC_API void ngpc_char_over_stats(ngpc_t* h, uint32_t out[3]) {
+    if (!h || !out) return;
+    const Machine* m = reinterpret_cast<Machine*>(h);
+    out[0] = m->over_frames; out[1] = m->over_lines; out[2] = m->over_worst;
+}
+
 NGPC_API void ngpc_set_vram_wait(ngpc_t* h, uint32_t cycles_per_byte) {
     if (!h) return;
     reinterpret_cast<Machine*>(h)->vram_wait = cycles_per_byte;
@@ -2901,6 +2927,7 @@ NGPC_API void ngpc_get_aux_state(ngpc_t* h, ngpc_aux_state_t* out) {
         out->timer_count[i] = m->timer_count[i];
         out->timer_clock[i] = (i == 0) ? m->prescaler_clock : 0u;   /* TMR8-005 */
     }
+    out->timer_clock[1]     = m->k2ge_pack();
     out->to3_half_periods   = m->to3_half_periods;
     out->ti0_pending_pulses = m->ti0_pending_pulses;
     out->irq_pending        = m->irq_pending;
@@ -3016,6 +3043,7 @@ NGPC_API int ngpc_set_aux_state(ngpc_t* h, const ngpc_aux_state_t* in) {
     }
     m->to3_half_periods   = in->to3_half_periods;
     m->prescaler_clock    = in->timer_clock[0];   /* TMR8-005: the shared prescaler */
+    m->k2ge_unpack(in->timer_clock[1]);           /* C.OVR and the store pairing */
     m->ti0_pending_pulses = in->ti0_pending_pulses;
     m->irq_pending        = in->irq_pending;
     m->block_resume_pc = 0xFFFFFFFFu;   /* CPU-508: no LDIR half way through */

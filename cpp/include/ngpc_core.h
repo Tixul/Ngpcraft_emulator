@@ -430,6 +430,10 @@ NGPC_API void ngpc_set_bios_wait(ngpc_t*, uint32_t cycles_per_byte);
 NGPC_API void ngpc_set_cart_wait(ngpc_t*, uint32_t cycles_per_byte);
 NGPC_API void ngpc_set_cart_data_wait(ngpc_t*, uint32_t cycles_per_byte);
 NGPC_API void ngpc_set_vram_wait(ngpc_t*, uint32_t cycles_per_byte);
+/* CHARACTER OVER, seen from outside: since the last reset, how many pictures and how many
+ * lines lost VISIBLE sprites to video-RAM accesses made while drawing, and the worst line.
+ * out[0] = pictures, out[1] = lines, out[2] = sprites lost on the worst line. */
+NGPC_API void ngpc_char_over_stats(ngpc_t*, uint32_t out[3]);
 NGPC_API void ngpc_set_ldir_cost(ngpc_t*, uint32_t cycles_per_byte);
 /* The WORD block copies (LDIRW/LDDRW), charged per ITERATION -- and an iteration
  * of the word form moves TWO bytes, so it is NOT the same number as ldir_cost.
@@ -695,7 +699,8 @@ typedef struct {
 
     /* --- the timers that pace the sound CPU, and the pending-interrupt mask */
     uint32_t timer_count[4];
-    uint32_t timer_clock[4];
+    uint32_t timer_clock[4];      /* [0] = the shared prescaler ; [1] = Character Over
+                                   * (Machine::k2ge_pack) ; [2] and [3] unused, 0 */
     uint32_t to3_half_periods;    /* TO3 is a flip-flop: parity is state  */
     uint32_t ti0_pending_pulses;
     uint64_t irq_pending;

@@ -180,5 +180,7 @@
   "As in the PC version. Also in the game menu (−).": "與 PC 版相同。也可在遊戲選單（−）中變更。",
   "LCD: softer, like the handheld's screen. Vivid: punchier, for a TV.": "LCD：更柔和，接近掌機螢幕。鮮豔：更飽滿，適合電視。",
   "Softens the pixels instead of keeping them square.": "讓像素更平滑，而不是維持方塊。",
-  "Filter:  ": "濾鏡：  "
+  "Filter:  ": "濾鏡：  ",
+  "Error: game closed and saved (see ngpcraft.log)": "錯誤：遊戲已儲存並關閉（見 ngpcraft.log）",
+  "Game resumed. To start over: −, Restart the game": "已繼續遊戲。重新開始：−，重新啟動遊戲"
 }

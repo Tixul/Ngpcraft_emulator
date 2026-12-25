@@ -509,6 +509,16 @@ def mirror_delay(s: QSettings) -> int:
 REWIND_CHOICES = (0, 10, 20, 30)          # seconds of history the UI offers
 
 
+def rewind_picture(s: QSettings) -> int:
+    """What a rewind shows: 1 = the picture of every frame, 4 = one picture in four
+    (lighter), 0 = none, the image stays still until you let go (lightest)."""
+    try:
+        v = int(s.value("debug/rewind_picture", 1))
+    except (TypeError, ValueError):
+        return 1
+    return v if v in (0, 1, 4) else 1
+
+
 def rewind_seconds(s: QSettings) -> int:
     """Seconds of frame-perfect rewind history to keep (0 = off). Each frame snapshot is
     ~48 KiB, so 10 s ~= 29 MB, 20 s ~= 58 MB, 30 s ~= 86 MB."""

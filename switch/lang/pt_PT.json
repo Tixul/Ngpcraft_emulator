@@ -180,5 +180,7 @@
   "As in the PC version. Also in the game menu (−).": "Como na versão para PC. Também no menu do jogo (−).",
   "LCD: softer, like the handheld's screen. Vivid: punchier, for a TV.": "LCD: mais suave, como o ecrã da consola. Vívido: mais intenso, para uma TV.",
   "Softens the pixels instead of keeping them square.": "Suaviza os píxeis em vez de os manter quadrados.",
-  "Filter:  ": "Filtro:  "
+  "Filter:  ": "Filtro:  ",
+  "Error: game closed and saved (see ngpcraft.log)": "Erro: jogo fechado e guardado (ver ngpcraft.log)",
+  "Game resumed. To start over: −, Restart the game": "Jogo retomado. Para recomeçar: −, reiniciar o jogo"
 }

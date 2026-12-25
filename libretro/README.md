@@ -22,4 +22,6 @@ ctest --test-dir libretro/build -C Release --output-on-failure
 
 For cartridge tests, configure with `-DNGPCRAFT_TEST_ROM=/path/to/game.ngp` and optionally `-DNGPCRAFT_TEST_ROM_LINK=/path/to/link_probe.ngc`. Without supplied ROMs, cartridge tests are not registered.
 
-Version 0.4 synchronizes the flash timing model and HLE BIOS with the desktop. The update passed five Libretro tests and 49 flash/save tests. The prebuilt DLL is Windows x64 only.
+Version 0.4 synchronizes the flash timing model and HLE BIOS with the desktop. The prebuilt DLL is Windows x64 only.
+
+**Core update of 2026-12-25**, prebuilt DLL included. The core follows new measurements made on a real console: sprites lost to video RAM traffic, colours changed in the middle of a line, video RAM access times, code running from RAM and micro-DMA time. With an external BIOS, two fixes: the first boot no longer shows a false "main battery" alert, and `handoff` mode uses the colours chosen in the BIOS for monochrome games. All six Libretro tests pass.

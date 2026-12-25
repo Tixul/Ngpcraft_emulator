@@ -21,6 +21,7 @@ import hashlib
 import os
 import re
 import stat
+import struct
 import sys
 import time
 from collections import deque
@@ -1723,6 +1724,13 @@ class SettingsPage(QWidget):
             ("20", "rewind_20"), ("30", "rewind_30")],
             str(cfg.rewind_seconds(self._settings)))
         self._lbl_rewind = QLabel()
+        self._rewind_pic = self._combo("debug/rewind_picture", [
+            ("1", "rewind_pic_full"), ("4", "rewind_pic_light"), ("0", "rewind_pic_none")],
+            str(cfg.rewind_picture(self._settings)))
+        self._lbl_rewind_pic = QLabel()
+        self._rewind_pic_hint = QLabel()
+        self._rewind_pic_hint.setObjectName("hint")
+        self._rewind_pic_hint.setWordWrap(True)
 
         self._runahead_box = self._combo("general/run_ahead", [
             ("0", "runahead_off"), ("1", "runahead_1"), ("2", "runahead_2")],
@@ -1775,6 +1783,8 @@ class SettingsPage(QWidget):
             _row(self._lbl_savemode, self._savemode),
             _row(self._lbl_flashsize, self._flashsize),
             _row(self._lbl_rewind, self._rewind),
+            _row(self._lbl_rewind_pic, self._rewind_pic),
+            self._rewind_pic_hint,
             _row(self._lbl_runahead, self._runahead_box),
             _row(self._lbl_cartwait, self._cartwait),
             _row(self._lbl_portable, self._portable),
@@ -2555,6 +2565,10 @@ class SettingsPage(QWidget):
         self._lbl_flashsize.setText(t("flash_size"))
         for i, key in enumerate(["flash_auto", "flash_4m", "flash_8m", "flash_16m"]):
             self._flashsize.setItemText(i, t(key))
+        self._lbl_rewind_pic.setText(t("rewind_pic"))
+        self._rewind_pic_hint.setText(t("rewind_pic_hint"))
+        for i, key in enumerate(["rewind_pic_full", "rewind_pic_light", "rewind_pic_none"]):
+            self._rewind_pic.setItemText(i, t(key))
         self._lbl_rewind.setText(t("rewind"))
         for i, key in enumerate(["rewind_off", "rewind_10", "rewind_20", "rewind_30"]):
             self._rewind.setItemText(i, t(key))
@@ -3310,6 +3324,31 @@ def rewind_speed(steps_held: int) -> int:
     return REWIND_MAX_SPEED
 
 
+class _RewindFrame(bytes):
+    """One frame of rewind history: the state (the bytes themselves) AND its picture.
+
+    A state holds the console's memory, not the image: the core only draws while a
+    frame RUNS. So going back restored the right moment but left the last played
+    picture on screen, frozen until the key came up. Replaying a frame to redraw it
+    would run the game (its flash writes, its cable) just to look at the past; keeping
+    the picture shows exactly what was there. Compressed: a few KiB against 48.
+    """
+
+    def __new__(cls, state: bytes, picture: bytes | None = None,
+                same_as: "_RewindFrame | None" = None):
+        self = super().__new__(cls, state)
+        if picture is not None:
+            self._picture = zlib.compress(picture, 1)
+        else:                              # lighter settings: an earlier frame's, or none
+            self._picture = same_as._picture if same_as is not None else None
+        return self
+
+    def picture(self) -> list[int] | None:
+        if self._picture is None:
+            return None
+        return list(struct.unpack(f"<{SCREEN_W * SCREEN_H}H", zlib.decompress(self._picture)))
+
+
 class _RewindBar(QWidget):
     """The rewind history as a strip under the game, while you are in it.
 
@@ -3547,6 +3586,9 @@ class PlayPage(QWidget):
         self._rewind: deque[bytes] = deque()           # frame-perfect history
         self._rw_pos: int | None = None    # scrub cursor, or None when live at the tip
         self._rw_hold = 0                  # steps the rewind key has been held
+        self._rw_pic_every = cfg.rewind_picture(settings)   # see cfg.rewind_picture
+        self._rw_pic_count = 0
+        self._past: _RewindFrame | None = None   # the past frame on screen; None = live
         self._rw_bar_timer = None          # keeps the strip up after a rewind
         self._rw_resume_after_drag = False  # was the game running when you grabbed it
         self._rewind_on = True
@@ -3835,6 +3877,8 @@ class PlayPage(QWidget):
         self.watches.rearm()
         self.apply_debug()                 # arm breakpoints + write-log for this ROM
         self._rebuild_rewind_buffer()      # pick up any rewind-length change
+        self._rw_pic_every = cfg.rewind_picture(self._settings)
+        self._past = None                  # (a rewound picture of the previous game)
         self._did_handoff = False; self._menu_ticks = 0; self._bios_frames = 0
         self._lib.note_launch(self._rom_path)   # one more play, and the most recent
         self._begin_run()
@@ -4062,6 +4106,7 @@ class PlayPage(QWidget):
         self.osd.setVisible(cfg.show_fps(self._settings)); self.osd.raise_()
         if cfg.rewind_seconds(self._settings) != (self._rewind.maxlen // 60 if self._rewind_on else 0):
             self._rebuild_rewind_buffer()      # rewind length changed -> resize the ring
+        self._rw_pic_every = cfg.rewind_picture(self._settings)
         self.refresh_toolbar()      # preference + fullscreen-hide + idle auto-hide, one place
         # Real fullscreen on the top-level window (was previously only a canvas-fill flag).
         win = self.window()
@@ -4397,6 +4442,7 @@ class PlayPage(QWidget):
         # behaviour we want here, but we clear the flag anyway so a later resume does
         # not step off a second time.
         self._bp_step_off = False
+        self._past = None                  # the core draws again from here
         summ, _ = self.machine.run(max(1, count), record=False)
         self._blit()
         return int(summ.executed)
@@ -4432,6 +4478,7 @@ class PlayPage(QWidget):
                 self.machine.set_breakpoints(saved)
             except Exception:
                 pass
+            self._past = None
             self._blit()
         return (False, ran)
 
@@ -4483,6 +4530,7 @@ class PlayPage(QWidget):
                 if self.machine.cpu().regs[7] > entry_sp:
                     break
         finally:
+            self._past = None
             self._blit()
         return ran
 
@@ -4499,6 +4547,7 @@ class PlayPage(QWidget):
         self._crashed = False
         self._bp_step_off = False
         self._did_handoff = False; self._menu_ticks = 0; self._bios_frames = 0
+        self._past = None
         self._rewind.clear(); self._rw_pos = None
         self.rewind_bar.setVisible(False)   # no history left to show
         self.watches.rearm()
@@ -4812,6 +4861,23 @@ class PlayPage(QWidget):
                 + bytes(self.machine.link_state())
                 + self.machine.read(0, STATE_MEM_LEN))
 
+    def _capture_rewind(self) -> _RewindFrame:
+        state = self._capture_state()
+        if self._rw_pic_every == 0:                    # still image: nothing to keep
+            return _RewindFrame(state)
+        last = self._rewind[-1] if self._rewind else None
+        self._rw_pic_count += 1
+        if (self._rw_pic_count < self._rw_pic_every
+                and last is not None and last._picture is not None):
+            return _RewindFrame(state, same_as=last)
+        self._rw_pic_count = 0
+        return _RewindFrame(state, self.machine.framebuffer_bytes())
+
+    def _picture(self) -> list[int]:
+        """What the screen shows: the past frame we rewound to, else the core's own."""
+        past = self._past.picture() if self._past is not None else None
+        return past if past is not None else self.machine.framebuffer()
+
     def _apply_state(self, body: bytes, aux: bool = True, link: bool = True,
                      rtc: bool = True) -> None:
         # Frames a link peer ran ahead for us describe the console we are about to
@@ -4883,6 +4949,7 @@ class PlayPage(QWidget):
                               rtc=False)
         else:
             self._flash("bad state"); return
+        self._past = None
         self._rewind.clear(); self._rw_pos = None      # a loaded state starts a new timeline
         self.rewind_bar.setVisible(False)
         self._blit()
@@ -4932,7 +4999,8 @@ class PlayPage(QWidget):
             self._rw_pos = len(self._rewind) - 1        # start scrubbing from the tip
         if self._rw_pos > 0:
             self._rw_pos -= 1
-        self._apply_state(self._rewind[self._rw_pos])
+        self._past = self._rewind[self._rw_pos]
+        self._apply_state(self._past)
         self._drain_audio_silently()
         self._blit()
         self._show_rewind_bar()
@@ -4945,14 +5013,16 @@ class PlayPage(QWidget):
         self.paused = True
         if self._rw_pos is not None and self._rw_pos < len(self._rewind) - 1:
             self._rw_pos += 1
-            self._apply_state(self._rewind[self._rw_pos])
+            self._past = self._rewind[self._rw_pos]
+            self._apply_state(self._past)
             self._flash(f"⏩ −{len(self._rewind) - 1 - self._rw_pos} f")
         else:
             self._leave_rewind()                        # branch from here if we had scrubbed
+            self._past = None
             self.machine.run_frames(1)
             self._gif_feed()
             self._rec_feed()
-            self._rewind.append(self._capture_state())
+            self._rewind.append(self._capture_rewind())
             self._flash("⏩ +1 f")
         self._drain_audio_silently()
         self._blit()
@@ -5079,7 +5149,8 @@ class PlayPage(QWidget):
         self._rewinding = False
         self._hold_rewind_bar()
         self._rw_pos = index
-        self._apply_state(self._rewind[index])
+        self._past = self._rewind[index]
+        self._apply_state(self._past)
         self._drain_audio_silently()
         self._blit()
         self._show_rewind_bar()
@@ -5090,7 +5161,8 @@ class PlayPage(QWidget):
         (48 KiB of image + the CPU struct + the sound/timer block + the 2112-byte link
         block, whose two 1 KiB FIFOs are nearly always almost empty -- a fixed size is
         what keeps the block ABI-stable, and it costs ~4% more ring: 28.5 -> 29.7 MiB
-        at the 10 s setting.)"""
+        at the 10 s setting.) Each frame also keeps its compressed picture, see
+        _RewindFrame: typically 2-8 KiB more."""
         secs = cfg.rewind_seconds(self._settings)
         self._rewind_on = secs > 0
         self._rewind = deque(maxlen=max(1, secs * 60))
@@ -5200,7 +5272,7 @@ class PlayPage(QWidget):
         d = Path(folder); d.mkdir(parents=True, exist_ok=True)
         scale = max(2, min(6, self._scale or 4))
         pix = ngpc_video.render_pixmap(
-            self.machine.framebuffer(), scale, self._filter, self._color, self._smooth,
+            self._picture(), scale, self._filter, self._color, self._smooth,
             self._scaler)
         stem = self._rom_path.stem if self._rom_path else "ngpc"
         name = f"{stem}_{datetime.now():%Y%m%d_%H%M%S}.png"
@@ -5504,6 +5576,7 @@ class PlayPage(QWidget):
         self.movie_rec = None
         self.movie_ended = None
         if movie.state:
+            self._past = None
             self._apply_state(movie.state)
             self._blit()
         self.movie_play = mv.Player(movie)
@@ -6052,7 +6125,8 @@ class PlayPage(QWidget):
                     self._rewind.pop()       # drop the current frame...
                     popped += 1
                 if popped:
-                    self._apply_state(self._rewind[-1])   # ...show the one before it
+                    self._past = self._rewind[-1]         # ...show the one before it
+                    self._apply_state(self._past)
                     self._drain_audio_silently()
                 # The strip below the picture, not a frame count over it: `⏪ 137`
                 # is a unit nobody thinks in, printed on the thing you are trying
@@ -6093,6 +6167,7 @@ class PlayPage(QWidget):
                 self._restart_audio()
             return
         self._stall_ticks = 0
+        self._past = None                    # a live frame is about to be drawn
         probing, wrange, rrange = self._capture_windows()
         locked = self.watches.locked()
         ran = 0
@@ -6173,7 +6248,7 @@ class PlayPage(QWidget):
                 except Exception:
                     pass                          # a debug tool must never kill the game
             if self._rewind_on:                  # frame-perfect rewind history
-                self._rewind.append(self._capture_state())
+                self._rewind.append(self._capture_rewind())
             if self._song is not None:           # per-frame note capture (.ngps export)
                 self._song.feed(self.machine.apu_state())
             # POWER-ON is handled INSIDE the core now: on the first HALT in BIOS space it
@@ -6312,7 +6387,7 @@ class PlayPage(QWidget):
         k = max(1, min(bw // SCREEN_W, bh // SCREEN_H))
         k = min(k, 8)                                    # cap the numpy cost
         pix = ngpc_video.render_pixmap(
-            fb if fb is not None else self.machine.framebuffer(), k, self._filter,
+            fb if fb is not None else self._picture(), k, self._filter,
             self._color, self._smooth, self._scaler)
         pix = ngpc_video.fit_pixmap(pix, bw, bh, self._aspect, self._smooth)
         self.lcd.setPixmap(pix)

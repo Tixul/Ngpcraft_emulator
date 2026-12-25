@@ -180,5 +180,7 @@
   "As in the PC version. Also in the game menu (−).": "PC 版と同じフィルターです。ゲームのメニュー（−）でも変えられます。",
   "LCD: softer, like the handheld's screen. Vivid: punchier, for a TV.": "LCD：本体の液晶のように柔らかく。ビビッド：テレビ向けの鮮やかな発色。",
   "Softens the pixels instead of keeping them square.": "ドットを四角のままにせず、なめらかにします。",
-  "Filter:  ": "フィルター：  "
+  "Filter:  ": "フィルター：  ",
+  "Error: game closed and saved (see ngpcraft.log)": "エラー：ゲームを保存して終了しました（ngpcraft.log 参照）",
+  "Game resumed. To start over: −, Restart the game": "続きから再開しました。最初から：−、ゲームを再起動"
 }

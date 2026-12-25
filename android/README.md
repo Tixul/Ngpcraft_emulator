@@ -1,8 +1,8 @@
-# NgpCraft for Android 1.4
+# NgpCraft for Android 1.6
 
-The native Android application is distributed as a signed universal APK through this repository's [Releases](https://github.com/Tixul/Ngpcraft_emulator/releases). Version 1.4 is prepared locally; the APK must be attached manually before it is available there.
+The native Android application is distributed as a signed universal APK through this repository's [Releases](https://github.com/Tixul/Ngpcraft_emulator/releases). Version 1.6 is prepared locally; the APK must be attached manually before it is available there.
 
-Android 7.0 or later is required (API 24). The APK includes arm64-v8a, armeabi-v7a and x86_64. Download `NgpCraft-1.4.apk`, open it on the device and allow installation from that source when Android requests it.
+Android 7.0 or later is required (API 24). The APK includes arm64-v8a, armeabi-v7a and x86_64. Download `NgpCraft-1.6.apk`, open it on the device and allow installation from that source when Android requests it.
 
 Features include a ROM library, touch controls, physical gamepads, display filters, cartridge saves, save states and two-player modes. Supply your own game ROMs; a clean-room HLE BIOS is embedded.
 
@@ -33,6 +33,10 @@ ES-DE command (with a find rule for `io.github.tixul.ngpcraft/.MainActivity`):
 A plain file path (such as Daijishō's `{file.path}`) can only be read inside the ROM folder chosen in NgpCraft with **ROM folder**, because the app does not ask for access to all files. Choosing the frontend's whole `ROMs` folder there is enough. A `content://` URI does not need this.
 
 ## Version history
+
+1.6 (versionCode 7): core synchronized with the desktop, from new measurements made on a real console (lost sprites, colours changed in the middle of a line, video RAM access times, code in RAM, micro-DMA time). Two devices need the same version to play together. Same package name and key as 1.3 to 1.5, so it installs over them and keeps your saves. Not yet tried on a device.
+
+1.5 (versionCode 6): cartridge saves can be exported and imported from the in-game menu (ROM with its save, `.flash`, `.srm`). The current save is backed up before an import.
 
 1.4 (versionCode 5): quitting or restarting a game while it was saving could fill the save with garbage; the save now always holds the cartridge's real contents. Same package name as 1.3, so it installs over it and keeps your saves.
 

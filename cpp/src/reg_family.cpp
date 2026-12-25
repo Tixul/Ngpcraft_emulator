@@ -309,8 +309,10 @@ bool exec_reg_family(Machine& m, ngpc_record_t* rec, uint8_t op, uint32_t pc,
                 if (n == 0) n = 16;
                 WR(do_shift(c, sub & 0x07, sz, rv, n));
                 /* Cycles are NOT constant: Toshiba list (8) gives `RLC #4, r` the
-                 * state "3 + n/4" -- the cost grows with the shift count. */
-                out_len = L(3); out_cycles = uint16_t(3 + n / 4); return true;
+                 * state "3 + n/4" -- the cost grows with the shift count. The list does not
+                 * say how n/4 rounds; the console does: SLL 1 costs the same as SLL 4
+                 * (vitesse_acces_2, 2026-12-25), so it rounds UP. */
+                out_len = L(3); out_cycles = uint16_t(3 + (n + 3) / 4); return true;
             }
             case 0xE: {  // 0xF0..0xF7  CP R, r
                 const uint32_t res = uint32_t((uint64_t(Rv) - rv) & mask);
@@ -321,7 +323,7 @@ bool exec_reg_family(Machine& m, ngpc_record_t* rec, uint8_t op, uint32_t pc,
                 unsigned n = uint8_t(c.regs[NGPC_XWA] & 0xFF) & 0x0F;   // A = XWA low byte
                 if (n == 0) n = 16;
                 WR(do_shift(c, sub & 0x07, sz, rv, n));
-                out_len = L(2); out_cycles = uint16_t(3 + n / 4);   // same "3 + n/4" state
+                out_len = L(2); out_cycles = uint16_t(3 + (n + 3) / 4);   // same "3 + n/4" state
                 return true;
             }
         }

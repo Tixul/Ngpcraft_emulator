@@ -795,6 +795,35 @@ struct Machine {
     static constexpr uint8_t kLayerAll      = 0x1F;
     uint8_t layer_mask = kLayerAll;
 
+    /* 🎨 LA COULEUR EST LUE QUAND LE POINT SORT, PAS QUAND LA LIGNE EST COMPOSEE.
+     * Console, ROM sonde_mi_ligne, 25/12/2026 : une couleur (0x830A, et le fond 0x83E0)
+     * ecrite au milieu d'une ligne coupe la ligne A L'ECRAN, a gauche l'ancienne, a droite la
+     * nouvelle. Defilement (0x8034), priorite (0x8030) et fenetre (0x8004) ne coupent pas.
+     * Et la ligne coupee est la PRECEDENTE : pendant que le K2GE compose la ligne N (tampon
+     * de ligne), il sort la ligne N-1. Donc `render_scanline(N)` compose N a la fin de la
+     * ligne N, et pendant la ligne N+1 une ecriture de palette recolore ce qui n'est pas
+     * encore sorti de la ligne N.
+     * MESURE sur la photo : 2 clocks par point (1,96), premier point 8 clocks apres le
+     * changement de ligne (RAS.V), a +-4 clocks pres, soit 2 points.
+     * `out_px` : l'adresse de palette de chaque point (0x82xx/0x83xx), ou une couleur toute
+     * faite si < 0x1000 (les gris du NGP mono, qui n'a pas de palette).
+     * Affichage seul : absent des sauvegardes d'etat (au pire une ligne d'une image). */
+    static constexpr int32_t kPixelClocks = 2;
+    static constexpr int32_t kPixelStart  = 8;
+    uint16_t out_px[kScreenWidth] = {};
+    uint32_t out_line = 0xFFFFFFFEu;             /* la ligne que out_px decrit */
+    bool     out_neg  = false;
+    static constexpr uint32_t kPalPendingMax = 256;
+    uint16_t pal_pending[kPalPendingMax] = {};   /* mots de palette ecrits par l'instruction */
+    uint32_t pal_pending_n = 0;
+    inline void note_palette_write(uint32_t a) {
+        if (a < 0x008200u || a >= 0x008400u || scanline != out_line + 1u) return;
+        const uint16_t w = uint16_t(a & ~1u);
+        if (pal_pending_n && pal_pending[pal_pending_n - 1u] == w) return;   /* 2e octet du mot */
+        if (pal_pending_n < kPalPendingMax) pal_pending[pal_pending_n++] = w;
+    }
+    void flush_palette_writes(uint32_t cycles);
+
     void render_scanline(uint32_t line);
     void snapshot_raster_line(uint32_t line) {
         if (line < kVisibleScanlines)
@@ -2142,6 +2171,7 @@ struct Machine {
         f &= kAddrMask;
         return (f >= 0x200000u && f <= 0x3FFFFFu) || (f >= 0x800000u && f <= 0x9FFFFFu);
     }
+    static inline bool bus_is_ram(uint32_t f) { f &= kAddrMask; return f >= 0x004000u && f < 0x00C000u; }
     /* Un acces de donnee : un nouveau cycle de bus (4 cy) sauf s'il tombe dans le meme
      * mot de 16 bits, dans le meme sens, que l'octet precedent. */
     inline void bus_note(uint32_t a, uint32_t dir) const {
@@ -2151,6 +2181,111 @@ struct Machine {
         if (key == bs_last) return;
         bs_last = key;
         bs_d += 4u;
+        ++(dir ? bs_dw : bs_dr);
+        if (k2ge_shared(a) && !in_vblank()) {
+            /* ⚡ LE FREIN EST PAR CYCLE DE BUS : un acces 32 bits le paie DEUX fois
+             * (ROM vitesse_acces, console 24/12/2026 : 10141 clocks les 512 ecritures
+             * longues, 8228 quand il n'etait compte qu'une fois), et la table des
+             * sprites est freinee en LECTURE comme le reste (6117 contre 4276 en RAM).
+             * Une copie de bloc a son propre prix (mem_family.cpp). */
+            if (!in_block_copy) bs_d += dir ? vram_wait : vram_read_wait;
+            k2ge_steal();
+        }
+    }
+    /* ===================== « CHARACTER OVER » (C.OVR, 0x8010 bit 7) =====================
+     * Le K2GE prepare les sprites de la ligne N+1 pendant que la ligne N s'affiche, dans
+     * la meme RAM video que le programme. Chaque acces du CPU lui vole un creneau ; il en
+     * a quelques-uns d'avance, puis il lui manque du temps et les DERNIERS sprites de la
+     * liste ne sont pas dessines sur cette ligne. Console (NGPC, 24/12/2026) :
+     *   - ROM character_over : meme seuil pour la table des sprites, les cartes et les
+     *     tuiles, en lecture, en ecriture et par `ldirw`, avec 16, 32, 48 ou 64 sprites ;
+     *     palettes et registres : jamais. Le decor reste intact.
+     *   - ROM vitesse_acces, escaliers : 19 acces 0 perdu, 20 -> 1, 21 -> 2 ... 31 -> 12.
+     *     Un octet compte comme un mot ; un acces 32 bits compte pour deux.
+     *   - le drapeau monte a CHAQUE fois des 19 acces (vitesse_acces_2, une ligne par
+     *     image, 25/12/2026 : 19 sur 8 departs, 8 phases chacun). A 18 il ne monte que
+     *     PARFOIS, et seulement si la rafale part tard dans la ligne (24 NOP ou plus) :
+     *     c'est le 18 de vitesse_acces. Ce « parfois » n'est pas modelise.
+     * Pendant la ligne 198 (celle qui prepare la ligne 0) les acces ne sont pas freines
+     * sur console : le K2GE n'y lit pas, donc rien n'y est vole.
+     * Le micro-DMA vole comme le CPU, un acces par mot et deux par long ; vers la palette,
+     * rien (vitesse_acces_2 : le seuil baisse d'autant). */
+    static constexpr uint32_t kCharOverFlagAt = 19;   /* acces par ligne : C.OVR monte   */
+    static constexpr uint32_t kCharOverFree   = 19;   /* acces par ligne sans sprite perdu */
+    mutable uint32_t vram_hits = 0;       /* acces voles pendant la ligne en cours */
+    mutable bool     char_over = false;   /* C.OVR, efface a la fin du VBlank */
+    uint32_t spr_lost = 0;                /* sprites perdus sur la ligne en cours d'affichage */
+    uint32_t over_frames = 0, over_lines = 0, over_worst = 0, over_frame = 0;  /* ngpc_char_over_stats */
+    static inline bool k2ge_shared(uint32_t a) {
+        return (a >= 0x008800u && a < 0x008C40u) || (a >= 0x009000u && a < 0x00C000u);
+    }
+    inline void k2ge_steal() const {
+        if (vram_hits < 255u) ++vram_hits;
+        if (vram_hits >= kCharOverFlagAt && !char_over) {
+            char_over = true;
+            const_cast<Machine*>(this)->mem[kK2geStatusAddress] |= 0x80;
+        }
+    }
+    /* La ligne se termine : ce qui y a ete vole manque a la suivante. */
+    inline void k2ge_line_end() {
+        spr_lost = vram_hits > kCharOverFree ? vram_hits - kCharOverFree : 0u;
+        if (spr_lost > 64u) spr_lost = 64u;
+        vram_hits = 0;
+    }
+    /* ===================== CE QUE LE CODE EN RAM REVELE (console, 25/12/2026) =====================
+     * En cartouche le bus 8 bits est sature et cache tout ceci ; en RAM on le voit. ROM
+     * vitesse_acces_2, et la ROM cpu_ram (boucles ALU, MOVE, BRANCH) retombe avec a 4
+     * clocks pres sur 5506, 3470 et 3146.
+     *   - `LD (mem),R` : 10 clocks a toutes les tailles, pas les 8 / 8 / 12 du catalogue.
+     *   - JRL : 2 clocks de plus que JR, pris ou non.
+     * ⚡ ET L'INSTANT DE L'ACCES COMPTE (ROM vitesse_acces_3, 102 mesures, 25/12/2026). Un
+     * acces attend la fin de la prelecture deja partie (4 clocks) : le meme `ld (xde+2),wa`
+     * coute 10 clocks a une adresse paire et 12 a une impaire, `ld wa,(xde+2)` l'inverse.
+     * `bus_shape` dit quand l'acces part (en clocks apres le decodage), quand l'instruction
+     * finit apres ce depart, et le repos du bus ensuite :
+     *   - regle generale : l'acces finit avec l'instruction, qui dure ce que dit le catalogue ;
+     *     si le bus n'a pas fini (RAM video freinee), c'est la suivante qui attend ;
+     *   - `LD (mem),R` court et `LD R,(R32)` court : l'acces part a 6 ;
+     *   - ecriture 32 bits : part a 4 ; en 3 octets elle dure 12 ;
+     *   - lecture de 3 octets ((r+d8), (r+), (-r), adresse courte) : part aussitot, finit
+     *     8 apres et laisse le bus 2 clocks au repos ;
+     *   - PUSH : part aussitot et dure 6, meme en 32 bits ; POP : 4 ; POP 32 bits : 2.
+     *   - RET : 20 clocks, dont 6 pour relire la cible.
+     * Code en RAM seulement : en cartouche le bus sature et cache tout. Le BIOS garde la
+     * regle d'avant (PUSH apres PUSH : +2) : c'est elle qui donne les 111 clocks mesures
+     * d'une interruption (v18, v19) ; `bus_shape` y donnerait 113 a 115. */
+    static constexpr int32_t kBusStore    = 10;
+    static constexpr int32_t kBusJrlExtra = 2;
+    static constexpr int32_t kBusPushChain = 2;   /* hors RAM */
+    bool bs_prev_push = false;
+    static constexpr int32_t kBusRetRam   = 20;
+    static constexpr int32_t kBusRetTail  = 6;
+    static constexpr int32_t kBusDjnz     = 6;
+    struct BusShape { int32_t start, finish, idle; };
+    bool bs_store = false, bs_long = false;      /* l'instruction en cours est un LD (mem),R */
+    mutable uint32_t bs_dr = 0, bs_dw = 0;       /* cycles de bus lus / ecrits par elle */
+    inline BusShape bus_shape(uint8_t op0, int32_t n, int32_t e, int32_t d) const {
+        if (n == 1) {                                                   /* la pile */
+            if (op0 >= 0x28 && op0 <= 0x3F) return {0, 6, 0};           /* PUSH rr / xrr */
+            const int32_t s = (op0 >= 0x58 && op0 <= 0x5F) ? 2 : 4;     /* POP xrr / le reste */
+            return {s, e - s, 0};
+        }
+        if (bs_long) return {4, n == 3 ? 8 : 6, 0};
+        if (n == 3 && bs_dw == 0) return {0, 4 + d, 2};
+        const int32_t bus = 4 * int32_t(bs_dr + bs_dw);
+        const int32_t s = (bs_store || (n == 2 && bs_dr == 1 && bs_dw == 0)) ? 6 : e > bus ? e - bus : 0;
+        return {s, e > s ? e - s : 0, 0};
+    }
+    /* Tout ceci dans un mot du blob de sauvegarde (timer_clock[1], qui ne servait plus) ;
+     * l'octet haut est une signature : un ancien etat n'a rien de tel et repart a zero. */
+    inline uint32_t k2ge_pack() const {
+        return 0xC5000000u | (vram_hits & 0xFFu) | ((spr_lost & 0x7Fu) << 8)
+             | (char_over ? 0x8000u : 0u) | (bs_prev_push ? 0x20000u : 0u);
+    }
+    inline void k2ge_unpack(uint32_t v) {
+        if ((v >> 24) != 0xC5u) v = 0;
+        vram_hits = v & 0xFFu; spr_lost = (v >> 8) & 0x7Fu;
+        char_over = (v & 0x8000u) != 0; bs_prev_push = (v & 0x20000u) != 0; bs_store = bs_long = false;
     }
     /* Une prelecture a l'adresse f : rend son cout en cycles et les octets qu'elle livre. */
     static inline int32_t bus_unit_cost(uint32_t f, int32_t& bytes) {
@@ -2178,12 +2313,13 @@ struct Machine {
     }
     /* Regle une instruction de n octets, e cycles d'execution, d cycles de donnee.
      * Rend sa duree en cycles. */
-    inline int32_t bus_settle(uint32_t pc0, int32_t n, int32_t e, int32_t d, bool taken, uint32_t npc) {
+    inline int32_t bus_settle(uint32_t pc0, int32_t n, int32_t e, int32_t d, bool taken, uint32_t npc, uint8_t op0 = 0) {
         pc0 &= kAddrMask;
         if (bs_fa_pending) { bs_fa = (pc0 + uint32_t(bs_q) + uint32_t(bs_inf_bytes)) & kAddrMask; bs_fa_pending = false; }
         if (((pc0 + uint32_t(bs_q) + uint32_t(bs_inf_bytes)) & kAddrMask) != bs_fa) {
             bs_q = 0; bs_inf_left = 0; bs_inf_bytes = 0; bs_fa = pc0;   /* PC change hors du modele */
         }
+        const int32_t n0 = n;
         int32_t t = 0;                    /* 1. les octets de l'instruction : ce qui manque cale */
         int32_t take = bs_q < n ? bs_q : n;
         bs_q -= take; n -= take;
@@ -2195,9 +2331,34 @@ struct Machine {
         }
         int32_t bt = t;                   /* horloge du bus */
         if (taken) {                      /* 2. redirection apres kBusRedirect cycles */
-            int32_t pre = kBusRedirect; bus_prefetch(pre); bt += kBusRedirect;
+            /* De RAM a RAM (16 bits) la cible est lue TOUT DE SUITE : vers une adresse
+             * paire le saut ne coute que ses 10 clocks, vers une impaire une instruction
+             * de 4 octets attend 2 clocks (vitesse_acces_2, JR/PA, JR/IM, BO/PA, BO/IM).
+             * ⛔ Pas dans le BIOS : le chemin d'interruption mesure (v18, v19) dit non. */
+            /* DJNZ (groupe registre, 3 octets) : il decremente d'abord, la cible n'est lue
+             * qu'apres 6 clocks. `djnz wa,$` en RAM : 14 clocks et non 12 (sonde_mi_ligne,
+             * K = 32 boucles par ligne ; invisible quand la cible est un NOP, vitesse_acces_3). */
+            const int32_t redirect = !(bus_is_ram(pc0) && bus_is_ram(npc)) ? kBusRedirect
+                                   : (op0 >= 0xC7 && op0 <= 0xEF) ? kBusDjnz : 0;
+            int32_t pre = redirect; bus_prefetch(pre); bt += redirect;
             bs_q = 0; bs_inf_bytes = 0; bs_inf_left = 0;
             bs_fa = npc & kAddrMask;
+        }
+        if (d > 0 && bus_is_ram(pc0)) {   /* 3a. code en RAM : l'acces a son instant, voir bus_shape */
+            if (!taken) {
+                const BusShape a = bus_shape(op0, int32_t(n0), e, d);
+                int32_t pre = a.start; bus_prefetch(pre);
+                int32_t s = t + a.start;
+                if (bs_inf_left || bs_inf_bytes) { s += bs_inf_left; bs_q += bs_inf_bytes; bs_inf_left = 0; bs_inf_bytes = 0; }
+                const int32_t T = s + a.finish, busy = s + d + a.idle;
+                if (busy >= T) { bs_inf_left = busy - T; return T; }      /* le bus finit apres elle */
+                int32_t avail = T - busy; bus_prefetch(avail);
+                return T;
+            }
+            if (op0 == 0x0E) {
+                int32_t avail = kBusRetTail; bus_prefetch(avail);
+                return t + kBusRetRam;
+            }
         }
         if (d > 0) {                      /* 3. les donnees, apres la prelecture en vol */
             if (bs_inf_left || bs_inf_bytes) {

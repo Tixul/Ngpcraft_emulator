@@ -1536,6 +1536,7 @@ bool Machine::micro_dma_service(unsigned vector_index) {
 
         if (kind <= 4) {
             /* One transfer, source to destination, at the size the mode names. */
+            const uint32_t src0 = src, dst0 = dst;
             uint32_t value = 0;
             for (uint8_t i = 0; i < size; ++i)
                 value |= uint32_t(read8(src + i)) << (8 * i);
@@ -1545,6 +1546,7 @@ bool Machine::micro_dma_service(unsigned vector_index) {
                 uint8_t byte = uint8_t(value >> (8 * i));
                 if (!io_store_filter(a, byte)) continue;      /* MEM-805, as the CPU's store() */
                 mem[a] = byte;
+                note_palette_write(a);
                 /* ⚡ A DMA WRITE IS STILL A WRITE, AND IT IS THE ONE RASTER WORK IS MADE OF.
                  * The event log exists to answer "when in the frame did this register
                  * change", and the answer for a scroll split is almost never a CPU store:
@@ -1564,6 +1566,11 @@ bool Machine::micro_dma_service(unsigned vector_index) {
                  * aimed at the Z80 or watchdog registers. */
                 io_action_write(*this, a, mem[a]);
             }
+            if (bus_sim && !in_vblank())                  /* C.OVR : meme bus, meme vol */
+                for (uint8_t i = 0; i < size; i += 2) {
+                    if (k2ge_shared((src + i) & kAddrMask)) k2ge_steal();
+                    if (k2ge_shared((dst + i) & kAddrMask)) k2ge_steal();
+                }
             switch (kind) {
                 case 0: dst += size; break;         /* (DMAD+) <- (DMAS)  */
                 case 1: dst -= size; break;         /* (DMAD-) <- (DMAS)  */
@@ -1573,8 +1580,15 @@ bool Machine::micro_dma_service(unsigned vector_index) {
             }
             /* Le transfert vient d'avoir lieu : il a pris le bus. 8 etats en 1 ou 2
              * octets, 12 en 4 (datasheet, micro-DMA). En cycles = x2. */
-            if (micro_dma_states)
-                dma_cost_cycles += 2u * ((size == 4) ? 12u : 8u) * micro_dma_states / 8u;
+            /* ⚖️ CONSOLE (vitesse_acces_3, 25/12/2026) : octet ou mot 16 clocks, long 20 et non
+             * 24, mot lu en cartouche 20 -- le « +2 etats » de la doc quand un cote est sur un
+             * bus 8 bits (DMA-011). Vers les tuiles pendant l'affichage : rien de plus. Un
+             * long lu en cartouche n'est pas mesure : les deux supplements s'ajoutent. */
+            if (micro_dma_states) {
+                const bool narrow = bus_sim && size > 1 && (bus_is_8bit(src0) || bus_is_8bit(dst0));
+                dma_cost_cycles += 2u * (8u + (size == 4 ? (bus_sim ? 2u : 4u) : 0u) + (narrow ? 2u : 0u))
+                                 * micro_dma_states / 8u;
+            }
         } else if (kind == 5) {
             ++src;                                   /* counter mode: nothing moves */
             /* ⚖️ LE MODE COMPTEUR N'EST PAS DOUBLE, ET C'EST MESURE (ROM v9, tir

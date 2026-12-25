@@ -16,7 +16,7 @@ On first launch the program creates these folders:
 | --- | --- |
 | `roms/` | your games |
 | `saves/` | cartridge saves, `<rom name>.srm`. Same format as the libretro core. |
-| `states/` | save states, `<rom name>.st1` to `.st5` |
+| `states/` | save states, `<rom name>.st1` to `.st5`, and the resume point, `<rom name>.auto` |
 | `thumbnails/` | auto-rendered covers. This is a cache: you can delete it. |
 | `covers/` | covers you choose, named `<rom name>.png` or `.jpg`. They replace the rendered ones. |
 
@@ -29,6 +29,7 @@ These files sit beside the folders:
 | `settings.ini`, `library.tsv` | settings; favourites, play counts and play time |
 | `system/` | written by the app for the core: the BIOS in use and the link cable's peer (`ngpcraft_link.cfg`) |
 | `ngpcraft.log` | the diagnostics log |
+| `ngpcraft.previous.log` | the log of the run before. After a crash, this is the one to read. |
 
 ## Official BIOS
 
@@ -74,6 +75,12 @@ Rewind keeps the last 20 seconds and plays them back at twice real speed. Fast-f
 
 Display modes: **full height** (758 × 720) or **sharp pixels ×4** (640 × 608, whole pixels).
 
+## Resuming a game
+
+Going back to the library, or quitting the app, keeps the point you left the game at. Opening the game again resumes there. **Restart the game** in the game menu starts it from the beginning.
+
+The resume point is ignored after a change of BIOS, power-on mode, console type or language, and while the link cable is set to Host or Join.
+
 ## Screen filters
 
 The same choices as the desktop emulator, with the same numbers (`ngpc_video.py`):
@@ -104,6 +111,8 @@ The build writes `switch/build/ngpcraft.nro`.
 ## Diagnostics
 
 `ngpcraft.log` records the emulation cost every 10 seconds as `emulation: X ms/frame`. A value under 16.6 ms holds 60 fps. The log also records how long each thumbnail took to render, and which bytes changed each time a save file is written.
+
+It also records the memory in use, at start-up and around each game. An error while a game runs saves the game, closes it and goes back to the library with a message. The reason is in the log. If memory runs out, rewind is switched off for that game.
 
 While a game runs, the save file is checked every 2 seconds. It is rewritten only when the cartridge's flash has changed. The console RAM and clock are written when the menu opens, on the HOME button and when the game is closed.
 

@@ -147,8 +147,9 @@ two HW-faithful overrides:
 | 0x008009 | RAS.V         | `frame_state.scanline & 0xFF` (0..197)            |
 | 0x008010 | 2D Status     | `0x40` when `frame_state.in_vblank`, else `0x00`  |
 
-C.OVR (sprite overflow, bit 7 of 0x008010) is **not modeled** —
-stays 0 always. Other bits of 0x008010 also stay 0 since they're
+C.OVR (Character Over, bit 7 of 0x008010) is modelled by the C++ core only
+(`Machine::k2ge_steal`, tests/test_character_over.py); in this Python cold-start
+image it stays 0. Other bits of 0x008010 also stay 0 since they're
 reserved.
 
 `frame_state=None` (the default) is byte-identical to
@@ -608,6 +609,6 @@ pipelines start consuming them.
 - CPU clock gear adjustments (`VECT_CLOCKGEARSET` 0..4) — the
   timing model is independent of CPU clock; gear changes affect
   cycle counts per scanline, not the scanline budget itself
-- Mid-frame raster IRQ handlers that swap palettes / OAM mid-line
-  — depends on Phase 3.3
+- Mid-frame raster IRQ handlers that swap palettes / OAM mid-line: not in this Python
+  model. The native core handles them, colours to the dot (see RENDERER.md 6.1.2)
 - Reverse stepping (negative `n`) — M5

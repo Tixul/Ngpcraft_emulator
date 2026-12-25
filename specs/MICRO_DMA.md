@@ -207,7 +207,11 @@ simplement **rien** de l'écart de temps.
 
 ---
 
-# 9bis. ⛔ LE TRANSFERT EST GRATUIT CHEZ NOUS — la datasheet le facture
+# 9bis. (historique) LE TRANSFERT ÉTAIT GRATUIT CHEZ NOUS — la datasheet le facture
+
+✅ **Corrigé.** Le transfert est payé, à chaque fois qu'il a lieu, avec les durées mesurées sur console le
+25/12/2026 : 16 clocks pour un octet ou un mot, **20 et non 24** pour 4 octets, 20 pour un mot lu en
+cartouche. Test : `tests/test_micro_dma_requests_do_not_coalesce.py`. La suite est l'état d'avant.
 
 `Machine::micro_dma_service` déplace l'octet et rend la main **sans facturer un seul
 cycle**. La fiche TMP95C061B, détail des registres de mode (p. 27), donne le coût :

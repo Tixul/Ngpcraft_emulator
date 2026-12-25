@@ -33,7 +33,10 @@
 #include <cstring>
 #include <ctime>
 #include <dirent.h>
+#include <exception>
+#include <malloc.h>
 #include <map>
+#include <new>
 #include <unordered_map>
 #include <mutex>
 #include <set>
@@ -42,6 +45,7 @@
 #include <vector>
 #ifdef __SWITCH__
 #include <arpa/inet.h>
+extern "C" char *fake_heap_start, *fake_heap_end;   // newlib's heap, set up by libnx
 #endif
 
 namespace {
@@ -59,6 +63,7 @@ constexpr const char* kCoverDir = NGPCRAFT_ROOT "/covers";
 constexpr const char* kSettings = NGPCRAFT_ROOT "/settings.ini";
 constexpr const char* kLibrary  = NGPCRAFT_ROOT "/library.tsv";
 constexpr const char* kLogFile  = NGPCRAFT_ROOT "/ngpcraft.log";
+constexpr const char* kPrevLog  = NGPCRAFT_ROOT "/ngpcraft.previous.log";   // the run before
 /* The libretro core's "system directory": a folder this program OWNS. The BIOS the player
  * picked (any name, anywhere on the card) is copied in as ngpc_bios.bin, the first name the
  * core looks for -- so no file of the player's is ever renamed or overwritten. */
@@ -143,6 +148,31 @@ void log_line(const char* fmt, ...) {
     std::fflush(g_log);
 }
 void toast(const std::string& text);
+
+/* Heap in use / heap there is: from the album, a homebrew only gets a part of the RAM. */
+void log_memory(const char* where) {
+#ifdef __SWITCH__
+    const struct mallinfo mi = mallinfo();
+    log_line("memory %s: %.1f MiB used of %.1f\n", where, static_cast<size_t>(mi.uordblks) / 1048576.0,
+             (fake_heap_end - fake_heap_start) / 1048576.0);
+#else
+    log_line("memory %s\n", where);
+#endif
+}
+
+void log_current_exception(const char* where) {
+    try { throw; }
+    catch (const std::exception& e) { log_line("EXCEPTION in %s: %s\n", where, e.what()); }
+    catch (...) { log_line("EXCEPTION in %s: unknown type\n", where); }
+    log_memory("at the exception");
+}
+
+/* Last words of an error nothing caught: it reaches the log before abort(). */
+void on_terminate() {
+    if (std::current_exception()) log_current_exception("terminate");
+    else log_line("TERMINATE without an exception\n");
+    std::abort();
+}
 
 // ---------------------------------------------------------------- translation files --
 unsigned hex4(const char* p) {
@@ -1085,7 +1115,8 @@ SDL_Surface* render_thumbnail(const std::string& file) {
     if (!read_file(std::string(kRomDir) + "/" + file, rom) || rom.size() < 0x30) return nullptr;
     ngpc_t* m = ngpc_create();
     if (!m) return nullptr;
-    if (ngpc_load_rom(m, rom.data(), rom.size()) != 0) { ngpc_destroy(m); return nullptr; }
+    struct Guard { ngpc_t* m; ~Guard() { if (m) ngpc_destroy(m); } } guard{m};   // an exception must not leak it
+    if (ngpc_load_rom(m, rom.data(), rom.size()) != 0) return nullptr;
     ngpc_set_language(m, 1);
     ngpc_set_timing_silicon(m, 10u, 8u);
     ngpc_set_k1ge_console(m, effective_mono() ? 1 : 0);   // the cover shows the console you play on
@@ -1112,6 +1143,7 @@ SDL_Surface* render_thumbnail(const std::string& file) {
         if (score > best_score) { best_score = score; best = fb; }
         if (best_score >= kThumbGoodEnough) break;
     }
+    guard.m = nullptr;
     ngpc_destroy(m);
     if (g_thumbs.stop || best_score <= kThumbBlankScore) return nullptr;
     SDL_Surface* s = SDL_CreateRGBSurfaceWithFormat(0, kGameW, kGameH, 32, SDL_PIXELFORMAT_ARGB8888);
@@ -1136,7 +1168,8 @@ void thumb_thread(void*) {
         if (!s && file_exists(thumb_path(file))) s = IMG_Load(thumb_path(file).c_str());
         if (!s) {
             const Uint64 t0 = SDL_GetTicks64();
-            s = render_thumbnail(file);
+            try { s = render_thumbnail(file); }
+            catch (...) { log_current_exception("thumbnail"); }
             log_line("thumbnail %s: %s in %llu ms\n", s ? "rendered" : "blank", file.c_str(),
                      static_cast<unsigned long long>(SDL_GetTicks64() - t0));
             if (s && IMG_SavePNG(s, thumb_path(file).c_str()) != 0)
@@ -1210,6 +1243,7 @@ struct Game {
     std::string name;             // without extension
     std::vector<uint8_t> rom;
     std::vector<uint8_t> last_written_save;
+    uint32_t machine = 0;         // machine_key() at launch
     unsigned frames = 0;          // frames emulated this session (play time)
 } g_game;
 
@@ -1286,7 +1320,12 @@ bool load_cell(CellFile& c) {
     std::vector<uint8_t> d;
     if (!read_file(kCellFile, d) || d.size() != sizeof(CellFile)) return false;
     std::memcpy(&c, d.data(), sizeof(CellFile));
-    return c.magic == kCellMagic && c.version == 1;
+    if (c.magic != kCellMagic || c.version != 1) return false;
+    /* 0x6C7A = the BIOS's "has booted" marker. 00 00 is a cell the BIOS never finished
+     * with, FF FF the filler an older version could store: neither holds any setting. */
+    const uint8_t* mark = c.ram + (0x6C7A - 0x4000);
+    if (mark[0] == mark[1] && (mark[0] == 0x00 || mark[0] == 0xFF)) c.has_ram = 0;
+    return true;
 }
 
 /* Into the game's save buffer, before the core's first frame takes it in. */
@@ -1297,13 +1336,16 @@ void cell_to_game(uint8_t* sram, size_t size) {
     }
     CellFile c;
     ngpc_rtc_t clock;
+    /* The console's cell or a blank one, never what this game's own file holds. Handed over
+     * in quick mode too: the core takes the monochrome-game colours from it. */
+    std::memset(sram + kBatteryOffset, 0, kBatterySize);
     if (load_cell(c)) {
         clock = c.rtc;
         const long long elapsed = static_cast<long long>(std::time(nullptr)) - c.saved_at;
         if (elapsed > 0 && elapsed <= kMaxCatchUp) clock = advance_clock(clock, elapsed);
-        if (g_game.bios_boot && c.has_ram) std::memcpy(sram + kBatteryOffset, c.ram, kBatterySize);
+        if (c.has_ram) std::memcpy(sram + kBatteryOffset, c.ram, kBatterySize);
         log_line("coin cell: clock caught up %lld s%s\n", elapsed,
-                 g_game.bios_boot && c.has_ram ? ", BIOS settings restored" : "");
+                 c.has_ram ? ", BIOS settings restored" : "");
     } else {
         clock = switch_clock();
         log_line("coin cell: none yet, clock set from the Switch\n");
@@ -1376,6 +1418,63 @@ void bank_playtime() {
     save_library();
 }
 
+// ---------------------------------------------------------------- resume --
+/* Going back to the library closes the game, but where the player was is kept in
+ * states/<rom>.auto and picked up at the next launch. It is only taken on the machine that
+ * made it (BIOS, power-on mode, console, language): after a change there, the game starts
+ * afresh so that the change shows. The menu's "Restart the game" starts over at any time. */
+struct ResumeHead { uint32_t magic, machine; };
+constexpr uint32_t kResumeMagic = 0x5352474Eu;      // "NGRS"
+std::string resume_path() { return std::string(kStateDir) + "/" + g_game.name + ".auto"; }
+
+uint32_t machine_key() {
+    uint32_t h = 2166136261u;
+    auto mix = [&h](uint8_t b) { h = (h ^ b) * 16777619u; };
+    for (uint8_t b : g_external_bios) mix(b);
+    mix(g_game.bios_boot); mix(effective_mono()); mix(g_set.japanese);
+    return h;
+}
+
+void save_resume() {
+    if (!g_game.running) return;
+    const size_t size = retro_serialize_size();
+    std::vector<uint8_t> buf(sizeof(ResumeHead) + size);
+    const ResumeHead head{kResumeMagic, g_game.machine};
+    std::memcpy(buf.data(), &head, sizeof(head));
+    if (!size || !retro_serialize(buf.data() + sizeof(head), size) ||
+        !write_file_atomic(resume_path(), buf.data(), buf.size()))
+        log_line("resume point NOT written\n");
+}
+
+/* After the save buffer is in place. The core takes that buffer in (and, on a BIOS boot,
+ * resets) on its first frame, so one silent frame runs before the state goes in. */
+void load_resume() {
+    if (g_set.link != LinkOff) return;              // two consoles start together
+    std::vector<uint8_t> buf;
+    ResumeHead head{};
+    const size_t size = retro_serialize_size();
+    if (!read_file(resume_path(), buf) || buf.size() != sizeof(head) + size) return;
+    std::memcpy(&head, buf.data(), sizeof(head));
+    if (head.magic != kResumeMagic || head.machine != g_game.machine) {
+        log_line("resume point from another console setup: ignored\n");
+        return;
+    }
+    g_buttons = 0;
+    g_mute = true;
+    retro_run();
+    g_mute = false;
+    // The clock kept running meanwhile: the state gets today's, not the one it left with.
+    constexpr size_t kStateRtc = 4 * sizeof(uint32_t) + sizeof(ngpc_cpu_t) +
+                                 sizeof(ngpc_aux_state_t) + sizeof(ngpc_link_state_t);
+    const uint8_t* sram = static_cast<const uint8_t*>(retro_get_memory_data(RETRO_MEMORY_SAVE_RAM));
+    if (sram && layout_ok(retro_get_memory_size(RETRO_MEMORY_SAVE_RAM)))
+        std::memcpy(buf.data() + sizeof(head) + kStateRtc, sram + kRtcOffset, sizeof(ngpc_rtc_t));
+    const bool ok = retro_unserialize(buf.data() + sizeof(head), size);
+    log_line("resume point %s\n", ok ? "loaded" : "refused");
+    if (ok) toast(T("Partie reprise. Pour recommencer : −, Redémarrer le jeu",
+                    "Game resumed. To start over: −, Restart the game"));
+}
+
 void audio_restart() {
     if (!g_audio) return;
     SDL_ClearQueuedAudio(g_audio);
@@ -1384,11 +1483,13 @@ void audio_restart() {
     SDL_PauseAudioDevice(g_audio, 0);
 }
 
-void rewind_reset();
+void rewind_new_game();
 void rewind_release_memory();
 
 bool start_game(const std::string& file) {
+    log_line("launching %s\n", file.c_str());
     stop_thumbnails();
+    log_memory("before the game");
     const std::string path = std::string(kRomDir) + "/" + file;
     if (!read_file(path, g_game.rom)) {
         toast(T("Lecture de la ROM impossible", "Could not read the ROM"));
@@ -1408,9 +1509,10 @@ bool start_game(const std::string& file) {
     g_game.name = stem(file);
     g_game.running = true;
     g_game.bios_boot = g_set.bios_boot && g_bios_kind != BiosKind::None;
+    g_game.machine = machine_key();
     g_game.frames = 0;
     g_game.last_written_save.clear();
-    rewind_reset();
+    rewind_new_game();
 
     // Before the first retro_run: that is when the core takes the buffer in.
     uint8_t* sram = static_cast<uint8_t*>(retro_get_memory_data(RETRO_MEMORY_SAVE_RAM));
@@ -1426,6 +1528,7 @@ bool start_game(const std::string& file) {
         }
     }
     cell_to_game(sram, sram_size);
+    load_resume();
     Entry& e = g_lib[file];
     e.plays += 1;
     e.last = static_cast<long long>(std::time(nullptr));
@@ -1433,11 +1536,14 @@ bool start_game(const std::string& file) {
     save_library();
     log_line("game started: %s (%zu bytes)\n", file.c_str(), g_game.rom.size());
     audio_restart();
+    log_memory("game loaded");
     return true;
 }
 
 void stop_game() {
     if (!g_game.running) return;
+    log_line("leaving the game\n");
+    save_resume();
     bank_playtime();
     /* Unload syncs the flash into the core's static SAVE_RAM one last time, then the
      * memory interface stops answering -- so keep the pointer, unload, then write. */
@@ -1466,18 +1572,27 @@ struct Rewind {
     std::vector<std::vector<uint8_t>> ring;
     size_t head = 0, count = 0;
     unsigned tick = 0;
+    bool off = false;             // no memory left for it in this game
 } g_rw;
 
+void rewind_new_game() { g_rw.off = false; g_rw.head = g_rw.count = 0; g_rw.tick = 0; }
 void rewind_reset() { g_rw.head = g_rw.count = 0; g_rw.tick = 0; }
 
 void rewind_capture() {
-    if (!g_set.rewind || g_link_connected) return;
+    if (!g_set.rewind || g_rw.off || g_link_connected) return;
     if (++g_rw.tick % kRewindEvery) return;
     const size_t size = retro_serialize_size();
     if (!size) return;
     if (g_rw.ring.size() < kRewindSlots) g_rw.ring.resize(kRewindSlots);
     std::vector<uint8_t>& slot = g_rw.ring[g_rw.head];
-    slot.resize(size);
+    try {
+        slot.resize(size);
+    } catch (const std::bad_alloc&) {
+        log_memory("full, rewind switched off for this game");
+        rewind_release_memory();
+        g_rw.off = true;
+        return;
+    }
     if (!retro_serialize(slot.data(), size)) return;
     g_rw.head = (g_rw.head + 1) % kRewindSlots;
     g_rw.count = std::min(g_rw.count + 1, kRewindSlots);
@@ -2397,6 +2512,7 @@ void capture_next() {
     if (++g_cap.pos < g_cap.order.size()) return;
     g_cap.active = false;
     save_settings();
+    log_line("buttons saved\n");
     toast(T("Touches enregistrées", "Buttons saved"));
 }
 
@@ -2823,6 +2939,7 @@ void applet_hook(AppletHookType hook, void*) {
     // Leaving for the HOME menu: the system may close us from there without asking.
     if (hook == AppletHookType_OnFocusState && appletGetFocusState() != AppletFocusState_InFocus) {
         flush_save();
+        save_resume();
         bank_playtime();
     }
 }
@@ -2916,7 +3033,10 @@ void apply_language() {
 
 int main(int, char**) {
     make_dirs();
+    std::remove(kPrevLog);                 // keep the last run's log: after a crash, it is the one to read
+    std::rename(kLogFile, kPrevLog);
     g_log = std::fopen(kLogFile, "w");
+    std::set_terminate(on_terminate);
     log_line("NgpCraft Switch %s\n", kVersion);
     detect_language();
     load_languages();
@@ -2972,8 +3092,13 @@ int main(int, char**) {
     retro_init();
 
     rescan();
+    log_memory("at start-up");
     bool running = true;
+    int errors = 0;
     while (running && appletMainLoop()) {
+      /* An error in one frame (memory, mostly) closes the game, saved, and goes back to the
+       * library: the player gets a message and the log a reason, not a fatal screen. */
+      try {
         SDL_Event ev;
         while (SDL_PollEvent(&ev))
             if (ev.type == SDL_QUIT) running = false;
@@ -3016,6 +3141,18 @@ int main(int, char**) {
         }
         draw_toast();
         SDL_RenderPresent(g_renderer);
+      } catch (...) {
+        log_current_exception("the main loop");
+        if (++errors > 3) break;
+        SDL_RenderSetClipRect(g_renderer, nullptr);
+        rewind_release_memory();
+        clear_text_cache();
+        g_cap.active = g_fb.active = false;
+        try { stop_game(); } catch (...) { log_current_exception("leaving the game"); g_game.running = false; }
+        g_screen = Screen::Shell;
+        toast(T("Erreur : partie fermée et sauvegardée (voir ngpcraft.log)",
+                "Error: game closed and saved (see ngpcraft.log)"));
+      }
     }
 
     stop_thumbnails();
@@ -3031,6 +3168,7 @@ int main(int, char**) {
     if (sockets) socketExit();
 #endif
     if (g_audio) SDL_CloseAudioDevice(g_audio);
+    g_audio = 0;
     SDL_DestroyTexture(g_game_tex);
     if (g_filter_tex) SDL_DestroyTexture(g_filter_tex);
     SDL_DestroyRenderer(g_renderer);
@@ -3040,3 +3178,18 @@ int main(int, char**) {
     if (g_log) std::fclose(g_log);
     return 0;
 }
+
+#ifdef __SWITCH__
+/* libnx calls this on EVERY way out, abort() included. The homebrew launcher unmaps our code
+ * right after: a thread still alive then dies on its next instruction, and the console shows
+ * a fatal 2168-0001 blaming the innocent sound thread (report of 2026-12-24) instead of
+ * going back to the launcher. On a normal exit both are already stopped. */
+extern "C" void userAppExit(void) {
+    if (g_thumbs.started && threadGetSelf() != &g_thumbs.thread) stop_thumbnails();
+    if (g_audio) {
+        log_line("stopped by an error: closing the sound\n");
+        SDL_CloseAudioDevice(g_audio);
+        g_audio = 0;
+    }
+}
+#endif

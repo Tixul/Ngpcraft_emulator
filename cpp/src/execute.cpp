@@ -147,6 +147,7 @@ void store(Machine& m, ngpc_record_t* rec, uint32_t addr, uint32_t value, uint8_
             }
             if (!m.io_store_filter(a, bytes[i])) continue;   /* MEM-805: ADREG read-only, status bits */
             m.mem[a] = bytes[i];
+            m.note_palette_write(a);
             if (m.bus_sim) m.bus_note(a, 1);
             /* VRAM-write wait (see Machine::vram_wait): the K2GE throttles CPU access to
              * display RAM DURING THE ACTIVE DRAWING PERIOD only -- in vblank the bus is
@@ -167,11 +168,12 @@ void store(Machine& m, ngpc_record_t* rec, uint32_t addr, uint32_t value, uint8_
              * display is being written". 0x8200-0x83FF used to pay vram_wait like VRAM --
              * never measured (machine.hpp, k2ge_access_as_ram). The silicon model follows
              * the doc; the legacy model is left as it was. */
-            if (m.vram_wait && i == 0 && (!m.in_block_copy || m.block_pays_vram)
+            /* Modele silicium (bus_sim) : le frein est compte dans bus_note, par cycle de bus. */
+            if (!m.bus_sim && m.vram_wait && i == 0 && (!m.in_block_copy || m.block_pays_vram)
                 && a >= (m.k2ge_access_as_ram ? 0x8200u : 0x8000u) && a <= 0xBFFF
                 && !(m.k2ge_access_as_ram && a <= 0x83FF)
                 && !m.in_vblank()) {
-                if (m.bus_sim) m.bs_d += m.vram_wait; else m.access_wait += m.vram_wait;
+                m.access_wait += m.vram_wait;
             }
             m.note_write(a, bytes[i]);      // the write log; disarmed, this is 2 compares
             /* The RTC's registers are not plain I/O bytes: a write sets the clock --

@@ -424,11 +424,53 @@ void apply_link_option() {
                                               : link_peer_address.c_str(), link_port);
 }
 
+/* The coin cell inside SAVE_RAM. 0x6C7A is the BIOS's "this console has booted" marker:
+ * zero = a blank cell. FF FF is not a cell at all but the filler this core used to leave
+ * there for a game first saved in hand-off mode. Fed to the real BIOS it passed for a
+ * configured console whose every variable read FF, and the first console boot opened on
+ * the red "main battery is running out" alert (Switch report, 2026-12-24). */
+constexpr uint32_t kBatteryBase = 0x004000;
+constexpr uint32_t kBootedMarker = 0x006C7A - kBatteryBase;
+
+void discard_unwritten_battery() {
+    if (save_ram.battery[kBootedMarker] == 0xFF && save_ram.battery[kBootedMarker + 1] == 0xFF)
+        std::memset(save_ram.battery, 0, sizeof(save_ram.battery));
+}
+
+/* 🎨 THE COLOURS CHOSEN FOR MONOCHROME GAMES, IN THE HAND-OFF. The setting is one byte,
+ * 0x6F94 (0..4); on its way to a cartridge the BIOS turns it into one of five 16-byte
+ * ramps (routine 0xFF5086), copied eight times to 0x6DD8 and blitted to 0x8380. The
+ * hand-off never runs that code, so every choice came out grey. Same port, same rules as
+ * the desktop's NativeSession._apply_bios_colour_theme: the table comes out of the
+ * player's own BIOS image, a blank cell keeps the power-on ramp, and the monochrome
+ * console has no such palette to theme. */
+void apply_bios_colour_theme() {
+    constexpr uint32_t kRoutine = 0xFF5086, kChoice = 0x006F94, kWork = 0x006DD8, kPalette = 0x008380;
+    constexpr uint8_t kHead[] = {0x3B, 0x29, 0x14, 0xC9, 0xEE, 0x04, 0xF2};
+    if (bios_kind != BiosKind::External || console_mono) return;
+    if (!save_ram.battery[kBootedMarker] && !save_ram.battery[kBootedMarker + 1]) return;
+    uint8_t code[sizeof(kHead) + 3];
+    if (ngpc_read_mem(machine, kRoutine, code, sizeof(code)) != 0 ||
+        std::memcmp(code, kHead, sizeof(kHead)) != 0) return;      // not the retail image
+    uint8_t choice = save_ram.battery[kChoice - kBatteryBase];
+    if (choice > 4) choice = 0;                                    // as the BIOS (0xFF265C)
+    const uint32_t table = code[7] | uint32_t(code[8]) << 8 | uint32_t(code[9]) << 16;
+    uint8_t theme[128];
+    if (ngpc_read_mem(machine, table + choice * 16u, theme, 16) != 0) return;
+    for (unsigned i = 16; i < sizeof(theme); ++i) theme[i] = theme[i - 16];
+    ngpc_write_mem(machine, kChoice, &choice, 1);
+    ngpc_write_mem(machine, kWork, theme, sizeof(theme));
+    ngpc_write_mem(machine, kPalette, theme, sizeof(theme));
+}
+
 /* Every reset in this core goes through here, so the hand-off-only rule is stated once. */
 void reset_machine() {
     const bool console_boot = using_external_bios_boot();
     ngpc_reset(machine, console_boot ? NGPC_RESET_BIOS_BOOT : NGPC_RESET_HANDOFF);
-    if (!console_boot) apply_bios_fingerprint();
+    if (!console_boot) {
+        apply_bios_fingerprint();
+        apply_bios_colour_theme();
+    }
 }
 
 void configure_machine() {
@@ -459,6 +501,7 @@ bool valid_flash_capacity(unsigned chip, uint32_t capacity) {
 
 void initialize_save_ram() {
     std::memset(&save_ram, 0xFF, sizeof(save_ram));
+    std::memset(save_ram.battery, 0, sizeof(save_ram.battery));   // no cell yet: blank, not FF
     save_ram.magic = kSaveMagic;
     save_ram.version = kSaveVersion;
     save_ram.rom_id = rom_id;
@@ -483,6 +526,8 @@ void restore_save_ram() {
         initialize_save_ram();
         return;
     }
+    discard_unwritten_battery();
+    if (!using_external_bios_boot()) apply_bios_colour_theme();   // the reset ran before the cell came
     if (using_external_bios_boot())
         ngpc_set_battery_ram(machine, save_ram.battery, kBatteryRamSize);
     ngpc_set_rtc(machine, &save_ram.rtc);
@@ -555,6 +600,7 @@ void reset_with_persistent_state() {
     if (!machine) return;
     sync_save_ram();
     configure_machine();
+    discard_unwritten_battery();
     if (using_external_bios_boot())
         ngpc_set_battery_ram(machine, save_ram.battery, kBatteryRamSize);
     ngpc_set_rtc(machine, &save_ram.rtc);
@@ -819,6 +865,7 @@ RETRO_API bool retro_load_game(const struct retro_game_info* game) {
                 get_variable("ngpcraft_cart_timing", "disabled") ? "OFF (untimed)"
                                                                  : "ON (silicon)");
 
+    std::memset(save_ram.battery, 0, sizeof(save_ram.battery));   // the last game's cell, not this one's
     reset_machine();
     pull_system_ram();
     initialize_save_ram();
@@ -943,6 +990,9 @@ RETRO_API bool retro_unserialize(const void* data, size_t size) {
     // how fast a byte shifts.
     if (ngpc_set_link_state(machine, &link) != 0) return false;
     ngpc_set_rtc(machine, &rtc);
+    /* A state taken inside the cartridge is past the power button: without this, one loaded
+     * right after a console boot had the first HALT of the game answered by a POWER press. */
+    if (cpu.pc >= kCart0Base && cpu.pc < 0xA00000) power_pressed = true;
     pull_system_ram();
     return true;
 }

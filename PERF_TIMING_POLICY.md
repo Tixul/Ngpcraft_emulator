@@ -477,6 +477,18 @@ python hw_calibration/corpus_gate.py         # 0,18 % moyen / 0,77 % pire, 26 ca
 
 ---
 
+### Mise a jour du 25/12/2026 (ROM 32, 47, 49, 50 et 51)
+
+- Corpus : 0,14 % moyen, 0,46 % pire (26 cases).
+- Code en RAM : un acces attend la fin de la prelecture deja partie. Regles dans `Machine::bus_shape`.
+- `ldirw` : 14 clocks par mot sans cout de depart depuis la RAM, 14n - 2 depuis la cartouche.
+- Micro-DMA : 16 clocks (octet, mot), 20 (32 bits, ou mot lu en cartouche), paye a chaque transfert.
+- Plus de 19 acces par ligne a la RAM video : des sprites disparaissent (Character Over).
+- Couleur (fond, palette) lue quand le point sort : 2 clocks par point, premier point vers 8 clocks (±4) apres le
+  changement de `RAS.V`, sur la ligne d'ecran `RAS.V` - 2. Defilement, priorite, fenetre : une valeur par ligne.
+- `djnz` en RAM vers lui-meme : 14 clocks.
+- Releve : `conformite`, source MES-VITESSE.
+
 ## 9sexies. (historique, 29/08) ROM v19 — la ristourne refutee. **L'etat courant est §9septies**
 
 > §9quinquies reste pour la genese. **Deux corrections l'ont depasse**, et elles vont

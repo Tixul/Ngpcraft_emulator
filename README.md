@@ -30,7 +30,7 @@ line counter. Each correction comes with a test that fails on the old behaviour
 | --- | --- |
 | Desktop | Python/Qt application described below; standalone builds in [Releases](https://github.com/Tixul/Ngpcraft_emulator/releases). |
 | Libretro 0.4 | [RetroArch core](libretro/README.md), with sources and a [Windows x64 prebuilt](libretro/prebuilt/windows-x86_64/). Compiles the same `cpp/` sources and `hle_bios/` firmware as the desktop. Supports **RetroAchievements** (existing Neo Geo Pocket sets) and cheats. |
-| Android 1.3 | [Native Android application](android/README.md), Android 7.0+, universal signed APK. Can be launched from frontends such as ES-DE and Daijishō. Prepared for manual publication in Releases. |
+| Android 1.6 | [Native Android application](android/README.md), Android 7.0+, universal signed APK. Can be launched from frontends such as ES-DE and Daijishō. Prepared for manual publication in Releases. |
 | Nintendo Switch 0.1 | [Native homebrew application](switch/README.md) (`.nro`) for a Switch running custom firmware, **without RetroArch**. Built from source with devkitPro; see [switch/README.md](switch/README.md). |
 
 Android sources are maintained separately; this repository contains its installation notes, while APKs are distributed as release assets. Android and Libretro use the same emulation core and clean-room HLE BIOS as the desktop.
@@ -39,6 +39,7 @@ Android sources are maintained separately; this repository contains its installa
 
 - your official BIOS, picked anywhere on the SD card whatever its file name, with a full boot through the BIOS. The clean-room HLE BIOS is used when there is none.
 - one coin cell shared by every game, as on the desktop: the BIOS settings are kept, and the clock keeps running while the Switch is off.
+- a game resumes where you left it when you open it again.
 - every button can be remapped, one by one or in a guided sequence: rewind (20 seconds), fast-forward (×2 to ×8), and save and load state. Loading a state asks for confirmation first.
 - the desktop's screen filters and colour profiles.
 - the link cable over the network, compatible with the PC version.
@@ -985,8 +986,16 @@ numbers are in [`hw_calibration/`](hw_calibration/README.md).
 | `block_cart_src_per_byte` — extra cycles per byte a block transfer reads **from the cart** | **2** | `cpu_calib_v21`, four paths of the same `ldirw`: RAM→RAM **14,04**, RAM→VRAM **14,12** (the destination costs **nothing**, +0,08), ROM→RAM **18,16**, ROM→VRAM **18,16** — the **source** carries all of it, +4,12 per word iteration, and the two effects are **additive** (+4,20 predicted). ⛔ The **byte** form's 2 cy is *derived* from the word measurement (4 ÷ 2), not measured directly |
 | `vram_wait` — cycles per **data access** to display RAM **during active display**, **block copies excluded** | **4** (10 until 2026-12-16) | `cpu_calib_v3` on silicon: **VWR 452** against **MEM 471**. Shipped at 0 until 2026-08-30, where VWR read **503** (+11.3 %) — and worse, a VRAM write cost *less* than a RAM write, since VRAM is excluded from `charge_data_access`. ⚡ **Per ACCESS, not per byte** — `cpu_calib_v20` page 3, silicon: a word write and a byte write to VRAM both cost **2,95 cy** more than the same write to RAM, ratio **1,00**. v3 could not tell (it only writes bytes, where the two forms coincide). The two shots agree on the value (2,74 and 2,95 cy/write) ⇒ **10** balanced both under the old credit model (v3 −0,9 %, v20 +1,3 %). ⛔ **2026-12-16: 10 → 4.** By then the core billed the 10 in full (7,08 cy per write on v20, VWR 422 on v3); 4 gives 2,99 and 449 — and 4 is also the measured VRAM *read* wait (v23). `tests/test_hwcal_silicon_corpus.py`. ⛔ **Not charged during a block transfer** (`in_block_copy`), and `cpu_calib_v21` says why: on a block copy the **destination costs nothing at all** — RAM→RAM 14,04 against RAM→VRAM 14,12, a difference of +0,08. The K2GE throttle is real on an isolated write and simply does not bite there. (Billing it anyway made the reference HiColor copier drift off its 4120-cycle slice and corrupt one line per band; `test_hicolor_copier_phase` catches it.) |
 
+Since 2026-12-25 the model also follows four more console ROMs: code running from **RAM** (each access
+waits for the prefetch already under way), block copies started from RAM or from the cartridge, sprites lost to
+video RAM traffic, and the length of a micro-DMA transfer (16 clocks for a byte or a word, 20 for 32 bits or a word
+read from the cartridge). The rules are in `Machine::bus_shape` (`cpp/src/machine.hpp`).
+A fifth ROM, `sonde_mi_ligne`, showed when a colour is read: as each dot leaves the chip, 2 clocks per dot. A colour
+written in the middle of a line therefore splits the line on screen, which is two lines above the value read in
+`RAS.V`. Scroll, plane priority and the window keep one value per line.
+
 **Where this lands.** Against 26 silicon measurements from five calibration ROMs, the model
-is at **0.18 % mean error, 0.77 % worst case** — every one of the 26 cells now under 1 %.
+is at **0.14 % mean error, 0.46 % worst case** — every one of the 26 cells under 1 %.
 Before this campaign: 4.78 % and 12.31 %. Re-run it with `python hw_calibration/corpus_gate.py`.
 
 ⚡ **And the interrupt path now lands on the official tables to the cycle.** Appendix B for
@@ -1559,6 +1568,10 @@ second tap still moves exactly 15 frames. The strip shows `×4` while it ramps, 
 picture that suddenly runs eight times faster with nothing on screen to say so reads as a
 glitch.
 
+**You see the game run backwards.** Every step of a held rewind, every single-frame step and
+every position of the strip shows the picture that was really on screen at that moment: each
+snapshot keeps its picture (compressed) beside the console's state.
+
 **Or drag the strip** to go straight to a moment instead of feeling your way there. It floats
 **over** the bottom of the picture — never in the layout, because there it took space and the
 image shrank the moment you touched rewind and grew back when you let go — and it shows where
@@ -1583,9 +1596,13 @@ nobody thinks in, it sat on the thing you were trying to look at, and it never a
 question you actually have while the key is down — how close you are to the end of the
 buffer.)
  Buffer length is set in **Settings ▸ General ▸ Rewind
-buffer**: **Off**, or 10 / 20 / 30 seconds. Each snapshot is ~48 KB, so the cost is roughly
-**10 s ≈ 29 MB, 20 s ≈ 58 MB, 30 s ≈ 86 MB** of RAM held while a game runs (Off = no cost).
+buffer**: **Off**, or 10 / 20 / 30 seconds. Each snapshot is ~51 KB plus its picture (about 5 KB), so the cost is roughly
+**10 s ≈ 33 MB, 20 s ≈ 66 MB, 30 s ≈ 99 MB** of RAM held while a game runs (Off = no cost).
 The default is 10 s.
+
+**Rewind picture**, just below, is for older PCs: **Full** (every frame, the default), **Light**
+(15 pictures per second: the game still goes back frame by frame, the image follows in small
+jumps) or **Still** (the image does not move until you let go, and nothing is kept for it).
 
 What it restores is the same thing a **save state** restores: the CPU plus the whole working
 image (I/O, RAM, VRAM). That means the **visible frame and game memory come back exactly**,

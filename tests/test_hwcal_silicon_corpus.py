@@ -55,7 +55,7 @@ def test_corpus_cases_are_within_one_percent_of_the_console(corpus, name):
 
 def test_v18_interrupt_fixed_cost_is_the_console_s_111_cycles():
     import v18_gate as g
-    v = g.read_core()
+    v = g.read_core(windows=9)
     assert v["RASV"] == 198
     costs = g.per_irq(v["W0"], [v["N0"], v["N8"], v["N24"]])
     slope, fixed, _ = g.fit(list(g.NOPS), costs)
@@ -67,7 +67,7 @@ def test_v19_interrupt_cost_does_not_depend_on_the_interrupted_loop():
     """The "rebate" (an IRQ refilling the queue of the interrupted code) was refuted on
     silicon: 112.6 / 112.0 / 110.7 / 110.5 cy, contrast +1.5."""
     import v19_gate as g
-    v = g.read_core()
+    v = g.read_core(windows=9)
     cost = g.per_irq([v[k] for k in ("W1", "W2", "W3", "W5")],
                      [v[k] for k in ("I1", "I2", "I3", "I5")])
     for got, si in zip(cost, (112.6, 112.0, 110.7, 110.5)):

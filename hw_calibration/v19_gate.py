@@ -57,7 +57,9 @@ PAGES = {0: ("W1", "W2", "W3", "W5"), 1: ("I1", "I2", "I3", "I5"), 2: ("RASV",)}
 J_RIGHT, J_LEFT = 0x08, 0x04
 
 
-def read_core(queue=0):
+def read_core(queue=0, windows=1):
+    """`windows` > 1 : mediane d'autant de fenetres. Le compteur bat de 1 a 4 d'une fenetre
+    a l'autre selon la phase ; en lire UNE seule, c'est juger la phase, pas le modele."""
     from core import native
     m = native.NativeMachine(ROM_PATH.read_bytes(),
                              bios=(ROOT / "bios.bin").read_bytes())
@@ -90,10 +92,14 @@ def read_core(queue=0):
             step(20, 0)
         else:
             raise SystemExit(f"page {pg} inatteignable")
-        step(len(names) * 60 + 280)
-        for i, n in enumerate(names):
-            s = "".join(key.get(tile(12 + j, 3 + i), " ") for j in range(5)).strip()
-            out[n] = int(s) if s.isdigit() else None
+        seen = {n: [] for n in names}
+        for k in range(windows):
+            step(250 if k else len(names) * 60 + 280)
+            for i, n in enumerate(names):
+                s = "".join(key.get(tile(12 + j, 3 + i), " ") for j in range(5)).strip()
+                seen[n].append(int(s) if s.isdigit() else None)
+        for n, got in seen.items():
+            out[n] = None if None in got else sorted(got)[len(got) // 2]
     return out
 
 

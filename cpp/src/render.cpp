@@ -138,6 +138,8 @@ struct PaletteView {
 constexpr uint16_t kK1geGrey[8] = {0x0FFF, 0x0DDD, 0x0BBB, 0x0999,
                                    0x0666, 0x0444, 0x0222, 0x0000};
 
+/* Rend l'ADRESSE de la couleur, pas la couleur : elle n'est lue qu'a la sortie du point
+ * (machine.hpp, `out_px`). Une valeur < 0x1000 est une couleur toute faite. */
 inline uint16_t resolve(const Machine& m, const PaletteView& pv,
                         unsigned code, unsigned value) {
     if (pv.compat) {
@@ -148,9 +150,16 @@ inline uint16_t resolve(const Machine& m, const PaletteView& pv,
          * K2GE's compat mode instead sends that level through a 12-bit palette, which
          * is what lets an NGPC colourise a mono cartridge. Same LUT, two machines. */
         if (m.k1ge_console) return kK1geGrey[level];
-        return color_at(m, pv.cpal + (p_c * 8u + level) * 2u);
+        return uint16_t(pv.cpal + (p_c * 8u + level) * 2u);
     }
-    return color_at(m, pv.base + code * 8u + value * 2u);
+    return uint16_t(pv.base + code * 8u + value * 2u);
+}
+
+/* Le point tel qu'il sort MAINTENANT : palette lue en direct, puis NEG (bit 7 du controle 2D,
+ * qui inverse chaque composante de tout ce que recoit l'ecran, hors-fenetre compris). */
+inline uint16_t emit(const Machine& m, uint16_t px, bool neg) {
+    const uint16_t c = px < 0x1000u ? px : color_at(m, px);
+    return neg ? uint16_t((c & 0x0FFFu) ^ 0x0FFFu) : c;
 }
 
 }  // namespace
@@ -175,7 +184,7 @@ void Machine::render_scanline(uint32_t line) {
      * a K2GE that was asked to imitate one. */
     const bool compat = k1ge_console || (mem[kK1geMode] & 0x80) != 0;
 
-    uint16_t* row = &framebuffer[line * kScreenWidth];
+    uint16_t* row = out_px;                 /* composee en adresses, coloree a la fin */
 
     /* 1. THE BACKDROP. The Tech Ref reads "D7=1, D6=0 sets the BGC valid, other
      *    values set it not valid and the background colour is set to black"
@@ -189,7 +198,7 @@ void Machine::render_scanline(uint32_t line) {
      *    memory cold start still resolves to 0, i.e. black). The enable bits do
      *    not gate the colour. */
     const uint8_t bgc = bgc_log[line];   /* as the line opened: K2GE-208, next line */
-    const uint16_t backdrop = color_at(*this, kPaletteBg + (bgc & 0x07) * 2u);
+    const uint16_t backdrop = uint16_t(kPaletteBg + (bgc & 0x07) * 2u);
     for (unsigned x = 0; x < kScreenWidth; ++x) row[x] = backdrop;
 
     /* --- the sprite line buffer -------------------------------------------------
@@ -221,6 +230,9 @@ void Machine::render_scanline(uint32_t line) {
     const PaletteView spr_pv{compat, kPaletteSprite, kK1geLut[0], kK1gePal[0]};
 
     unsigned prev_h = 0, prev_v = 0;
+    /* « Character over » : les derniers de la liste n'ont pas eu le temps (machine.hpp). */
+    const unsigned drawn = 64u - spr_lost;
+    unsigned missing = 0;                          /* diagnostic: VISIBLE sprites left out */
     for (unsigned i = 0; i < 64; ++i) {
         const uint32_t o = kOamBase + i * 4u;
         const uint8_t attrib = mem[o + 1];
@@ -252,6 +264,13 @@ void Machine::render_scanline(uint32_t line) {
         uint8_t px[8];
         tile_row(*this, tile, v_flip ? (7u - py) : py, px);
 
+        if (i >= drawn) {
+            bool seen = false;
+            for (unsigned i2 = 0; i2 < 8; ++i2)
+                if (px[h_flip ? (7u - i2) : i2] && ((screen_x + i2) & 0xFFu) < kScreenWidth) seen = true;
+            missing += seen;
+            continue;
+        }
         for (unsigned i2 = 0; i2 < 8; ++i2) {
             const unsigned sx = (screen_x + i2) & 0xFFu;
             if (sx >= kScreenWidth) continue;
@@ -261,6 +280,11 @@ void Machine::render_scanline(uint32_t line) {
             owner_value[pr_c - 1u][sx] = 1;
             owner_color[pr_c - 1u][sx] = resolve(*this, spr_pv, code, value);
         }
+    }
+
+    if (missing) {
+        ++over_lines; if (missing > over_worst) over_worst = missing;
+        if (over_frame != frame_count + 1u) { over_frame = frame_count + 1u; ++over_frames; }
     }
 
     /* 🔍 The debug layer mask (machine.hpp) gates COMPOSITION, never the line buffer
@@ -317,23 +341,33 @@ void Machine::render_scanline(uint32_t line) {
      *    which covers the whole screen -- so this is a no-op on a fresh reset.
      *    The fill colour comes from the WINDOW palette block (0x83F0), NOT the
      *    backdrop block -- see kPaletteOow above (Fatal Fury's black letterbox). */
-    const uint16_t oowc = color_at(*this, kPaletteOow + (g.ctl2d & 0x07) * 2u);
+    const uint16_t oowc = uint16_t(kPaletteOow + (g.ctl2d & 0x07) * 2u);
     const unsigned y_in = (line >= g.wba_v) && (line < unsigned(g.wba_v) + g.wsi_v);
     for (unsigned x = 0; x < kScreenWidth; ++x) {
         const bool x_in = (x >= g.wba_h) && (x < unsigned(g.wba_h) + g.wsi_h);
         if (!y_in || !x_in) row[x] = oowc;
     }
 
-    /* 8. NEG. Bit 7 of the 2D control inverts every component of every pixel the LCD
-     *    receives -- the out-of-window fill included, which is why it runs last. */
-    if (g.ctl2d & 0x80) {
-        for (unsigned x = 0; x < kScreenWidth; ++x) {
-            const uint16_t c = row[x];
-            const uint16_t r = uint16_t((c & 0x0F) ^ 0x0F);
-            const uint16_t gg = uint16_t(((c >> 4) & 0x0F) ^ 0x0F);
-            const uint16_t b = uint16_t(((c >> 8) & 0x0F) ^ 0x0F);
-            row[x] = uint16_t((b << 8) | (gg << 4) | r);
-        }
+    /* 8. LA COULEUR (et NEG, qui passe en dernier) avec la palette de cet instant. Une
+     *    ecriture de palette pendant la ligne suivante recolore la fin : ci-dessous. */
+    out_line = line;
+    out_neg = (g.ctl2d & 0x80) != 0;
+    uint16_t* fb = &framebuffer[line * kScreenWidth];
+    for (unsigned x = 0; x < kScreenWidth; ++x) fb[x] = emit(*this, out_px[x], out_neg);
+}
+
+/* Les mots de palette ecrits par l'instruction (ou le micro-DMA) qui vient de durer `cycles`.
+ * Un seul : il est pose quand elle finit. Plusieurs (LDIR) : repartis sur sa duree. */
+void Machine::flush_palette_writes(uint32_t cycles) {
+    const uint32_t n = pal_pending_n;
+    pal_pending_n = 0;
+    if (scanline != out_line + 1u) return;
+    uint16_t* fb = &framebuffer[out_line * kScreenWidth];
+    for (uint32_t i = 0; i < n; ++i) {
+        const int32_t t = int32_t(cycle_residue + cycles * (i + 1u) / n) - kPixelStart;
+        const uint32_t from = t <= 0 ? 0u : uint32_t(t + kPixelClocks - 1) / kPixelClocks;
+        for (uint32_t x = from; x < kScreenWidth; ++x)
+            if (out_px[x] == pal_pending[i]) fb[x] = emit(*this, out_px[x], out_neg);
     }
 }
 

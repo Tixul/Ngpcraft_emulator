@@ -1,60 +1,52 @@
-# NgpCraft Emulator - what's new since v4.0.1
+# NgpCraft Emulator - what's new since v4.0.3
 
-More fixes checked on a real Neo Geo Pocket Color, mostly sound and link cable, a fix for
-the Homebrew page, and a new version for the Nintendo Switch.
+This version draws and times games closer to a real Neo Geo Pocket Color, from new
+measurements made on the console. Rewinding now shows the game going backwards, and the
+Nintendo Switch version picks up your game where you left it.
 
-## New: Nintendo Switch version
+## Closer to the console
 
-`ngpcraft.nro` is a homebrew application for a Switch running custom firmware. It does not
-need RetroArch. Copy it to `sdmc:/switch/` and your games to `sdmc:/switch/ngpcraft/roms/`,
-then start it from the Homebrew Menu.
+- **Sprites disappear when the console would drop them** ("Character Over"). A program that
+  reads or writes video RAM too often while the picture is being drawn loses the last sprites
+  of its list on the next lines. The status bit at 0x8010 rises too. Homebrew that looked fine
+  here and flickered on the console now shows it. Commercial games are practically unaffected.
+- **A colour changed in the middle of a line now splits that line**: the old colour stays on
+  the left, the new one shows on the right. Gradients made line by line get the same small
+  step near the edge of the screen as on the hardware.
+- **Video RAM accesses take the time they take on the console**, including reads of the sprite
+  table and 32-bit accesses.
+- **Code running from RAM is timed much closer to the console**: jumps, reads, writes, the
+  stack, shifts and block copies.
+- **Micro-DMA transfers take their real time, when they happen.** Their cost used to pile up
+  and fall in one lump at the start of the vertical blank.
 
-- **The same emulation** as the other versions: the same core, timing and clean-room BIOS.
-  Saves and save states work as in the RetroArch core.
-- **An interface like the desktop's**: a library with covers rendered from each game,
-  favourites, sorting, play time and a Resume page.
-- **Your official BIOS**, picked anywhere on the SD card whatever its file name, with a full
-  boot through the BIOS. As on the console, one coin cell keeps the BIOS settings and the
-  clock for every game.
-- **Every button can be changed**, one at a time or all in a row. Rewind (20 seconds),
-  fast-forward (×2 to ×8), save state and load state can go on any button. Loading a state
-  asks first.
-- **The desktop's screen filters** (scanlines, LCD grid, CRT) and colour profiles.
-- **Link cable over the network**, with another Switch or with the PC version.
-- **Six languages**: French, English, Japanese, Portuguese, Simplified and Traditional
-  Chinese. It follows the Switch's language.
+## Desktop
 
-Details are in [switch/README.md](switch/README.md).
+- **Rewind shows the real pictures.** While you hold rewind, you see the game run backwards
+  instead of a still image.
+- **New setting: Rewind picture** (Settings, General): every frame, one frame in four, or a
+  still image. The last two are lighter for older PCs.
 
-## Fixes
+## Nintendo Switch
 
-- **Homebrew page: the links opened an empty page.** Each game now opens its real page on
-  ngpc-dev.com.
-- **Link cable games ran slightly slow.** Every byte sent over the cable took one bit too
-  long. A cable exchange now takes the same time as on the console (within 0.4 %).
-- **Music starts in step with the console.** In most SNK games, the sound processor got its
-  first tick half a beat off. The edge that drives it was measured on the console, and the
-  emulator now uses the same one.
-- **Sound volume follows the real chip.** Each volume step is now 2 dB, as on the hardware,
-  so quiet notes and fades sound as they should. A pitch change now takes effect at the
-  right moment.
-- **Timers and the serial port behave like the console's**: the four timers share one
-  clock, and the serial port stops when that clock is stopped.
-- **Palette changes during the picture** are no longer slowed down.
+- **Your game resumes where you left it.** Going back to the library, then opening the game
+  again, no longer starts it from the beginning. To start over, use Restart the game in the
+  game menu.
+- **Protection against crashes.** If an error happens, the game is saved and closed, and you go
+  back to the library with a message. If memory runs out, only the rewind is turned off.
+- **The log of the previous run is kept** as `ngpcraft.previous.log`, to help find the cause of
+  a crash.
 
-## Built-in BIOS (used when you have no BIOS file)
+## Nintendo Switch and RetroArch
 
-- **Link cable and alarm functions now give the same results as the original BIOS.** This
-  includes the cable status and buffer calls and setting an alarm.
-- **A game could not write to its own save area** after asking the BIOS to protect the
-  flash. It now behaves like the original BIOS.
-- **The screen and LED settings a game starts with** now match the console.
+- **No more false "main battery" warning** the first time a game starts through an official BIOS.
+- **The colours chosen in the BIOS for monochrome games** are now used when a game starts
+  directly, without the BIOS screens.
 
 ## Good to know
 
-- **Online play**: both players need this version. Older versions refuse the connection and
-  say so.
-- **Save states** made with v4.0.1 still load. The sound volume is converted, and the
-  timers may resume a fraction of a beat apart.
-- **Android, RetroArch and the Switch** get the same emulation fixes. The Homebrew page is desktop
-  only.
+- **Online play**: both players need this version. A different version is refused, with a
+  message that says so.
+- **Save states** made with v4.0.3 still load.
+- **Android (1.6) and RetroArch** get the same emulation fixes. On Android, both devices need the
+  same version to play together.

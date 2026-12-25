@@ -33,6 +33,7 @@ from __future__ import annotations
 import unittest
 
 from core import native
+from ngpc_native import apply_timing
 
 # The micro-DMA channel-0 control registers, as memory.cpp indexes cregs.
 CREG_DMAS0, CREG_DMAD0, CREG_DMAC0, CREG_DMAM0 = 0x00, 0x10, 0x20, 0x22
@@ -129,6 +130,63 @@ class MicroDmaRequestsDoNotCoalesceTests(unittest.TestCase):
             "a block copy in flight lost HBlank DMA requests: they were being OR-ed "
             "into one pending bit and answered once, between instructions",
         )
+
+    def test_the_bus_time_is_paid_as_it_goes_not_in_a_lump_at_the_vblank(self) -> None:
+        """Found 2026-12-25 with ROM 51 (vitesse_acces_3): the cost of a transfer was only
+        charged when some interrupt happened to be pending. A table running down the
+        picture was therefore free, and the whole bill fell on the first instruction
+        of the VBlank, which lasted 13 scanlines."""
+        steps = {}
+        for armed in (False, True):
+            with self._machine() as m:
+                apply_timing(m, "silicon")
+                m.write(TRUN, bytes([0x80]))
+                m.write(0x8000, bytes([0x40]))     # no VBlank request: NOTHING is pending
+                m.write(T01MOD, bytes([0x01]))     # timer 0 on its fastest internal clock
+                m.write(DMA0V, bytes([INTT0_VECTOR if armed else 0]))
+                m.write(TRUN, bytes([TRUN_ARMED]))
+                m.run_frames(1)
+                while m.aux_state().scanline != 100:
+                    m.run(1, record=False)
+                count, line = 0, 100
+                while line < 151:
+                    m.run(1, record=False)
+                    count, line = count + 1, m.aux_state().scanline
+                steps[armed] = count
+                m.write(0x8000, bytes([0xC0]))     # ...until this one, which opened the door
+                while line < 160:
+                    m.run(1, record=False)
+                    now = m.aux_state().scanline
+                    self.assertLessEqual(now - line, 1, f"line {line} -> {now} in one instruction")
+                    line = now
+        self.assertLess(steps[True], steps[False] * 0.95, "the transfers cost nothing during the picture")
+
+    def test_the_price_of_one_transfer(self) -> None:
+        """Console, ROM 51 (vitesse_acces_3), 2026-12-25: 16 clocks for a byte or a word,
+        20 for a long (the data sheet's 24 was wrong here), and 20 for a word read from the
+        cartridge -- the "+2 states on an 8-bit bus" of the data sheet."""
+        for name, mode, src, clocks in (("byte", 0x10, TABLE, 16), ("word", 0x11, TABLE, 16),
+                                        ("long", 0x12, TABLE, 20), ("word, cartridge", 0x11, 0x200100, 20)):
+            with self.subTest(name), self._machine() as m:
+                apply_timing(m, "silicon")
+                m.write(TRUN, bytes([0x80]))
+                m.write(0x5C00, b"\x68\xFE")            # jr $, in RAM
+                cpu = m.cpu()
+                cpu.pc = 0x5C00
+                cpu.cregs[CREG_DMAS0], cpu.cregs[CREG_DMAM0] = src, mode
+                m.set_cpu(cpu)
+                m.write(T01MOD, bytes([0x01]))
+                m.write(TRUN, bytes([TRUN_ARMED]))
+                m.run(50, record=False)
+                seen, before = set(), None
+                for _ in range(400):                      # the raster's own clock
+                    m.run(1, record=False)
+                    aux = m.aux_state()
+                    now = aux.scanline * 515 + aux.cycle_residue
+                    if before is not None and now > before:
+                        seen.add(now - before)
+                    before = now
+                self.assertEqual(max(seen) - min(seen), clocks, seen)
 
 
 if __name__ == "__main__":

@@ -266,9 +266,8 @@ static uint32_t load_sized(const Machine& m, uint32_t a, uint8_t sz) {
     m.charge_data_access(a);
     /* Lecture VRAM en affichage actif : le K2GE freine aussi les LECTURES (console :
      * +3,95 cy sur une lecture RAM, avec gigue). Voir `k2ge_access_as_ram`. */
-    if (m.vram_read_wait && a >= 0x009000u && a <= 0x00BFFFu && !m.in_vblank()) {
-        if (m.bus_sim) m.bs_d += m.vram_read_wait; else m.data_wait_cycles += m.vram_read_wait;
-    }
+    if (!m.bus_sim && m.vram_read_wait && a >= 0x009000u && a <= 0x00BFFFu && !m.in_vblank())
+        m.data_wait_cycles += m.vram_read_wait;   /* bus_sim : compte dans bus_note */
     switch (sz) {
         case 0:  return m.read8(a);
         case 1:  return uint32_t(m.read8(a)) | (uint32_t(m.read8(a + 1)) << 8);
@@ -374,6 +373,7 @@ static bool exec_source(Machine& m, ngpc_record_t* rec, uint32_t pc,
 
         unsigned iterations = 0;
         uint32_t cart_src_extra = 0;
+        bool video_src = false;
         /* CPU-508: slice the transfer loops. `resumed` = this is the same LDIR
          * coming back after a pause (possibly after an interrupt handler). */
         const bool sliced  = repeats && !is_compare && m.block_slice != 0;
@@ -389,6 +389,13 @@ static bool exec_source(Machine& m, ngpc_record_t* rec, uint32_t pc,
                 ((src >= 0x200000u && src <= 0x3FFFFFu) ||
                  (src >= 0x800000u && src <= 0x9FFFFFu)))
                 cart_src_extra += nb * m.block_cart_src_per_byte;
+            /* Lire la SOURCE en RAM video pendant l'affichage : +2 clocks par iteration
+             * (console, vitesse_acces : 11418 contre 10296 les 512 mots). L'ECRITURE, elle,
+             * tient dans la duree de l'iteration : RAM -> tuiles coute comme RAM -> RAM.
+             * Meme prix en octets (vitesse_acces_2, COT>R). */
+            if (m.bus_sim && Machine::k2ge_shared(src) && !m.in_vblank()) {
+                cart_src_extra += 2; video_src = true;
+            }
             if (iterations == 0) record_read(rec, src, v, sz);
 
             if (is_compare) {
@@ -502,9 +509,16 @@ static bool exec_source(Machine& m, ngpc_record_t* rec, uint32_t pc,
          *
          * ⚖️ Et `e.extra` n'a pas le meme probleme : les operations bloc n'acceptent que
          * le mode `(R)` (garde `mm > 7` plus haut), que la table (10) chiffre a **+0**. */
+        /* ⚡ SUR CONSOLE, ce terme constant n'apparait pas : 14 clocks par iteration, rien de
+         * plus, que le code soit en RAM (vitesse_acces_2) ou en cartouche (vitesse_acces_3 :
+         * 0 a 48 mots, vers RAM et vers tuiles, 25/12/2026) -- sauf, code en RAM, quand la
+         * source est la RAM video pendant l'affichage. En cartouche il manque meme 2 clocks
+         * PAR COPIE, quel que soit le nombre de mots. LDI et LDD : 18 clocks et non 16. */
+        const bool from_cart = m.bus_sim && Machine::bus_is_8bit(pc);
+        const int tail = (paused || (m.bus_sim && !is_compare && !video_src)) ? (from_cart && !paused ? -2 : 0) : 2;
         out_cycles = uint16_t(
-            (repeats ? per * iterations + (paused ? 0 : 2) + cart_src_extra
-                     : (is_compare ? 6 : 8)) + e.extra);
+            (repeats ? unsigned(int(per * iterations) + tail) + cart_src_extra
+                     : (is_compare ? 6 : m.bus_sim ? 9 : 8)) + e.extra);
         return true;
     }
 
@@ -898,6 +912,7 @@ static bool exec_dest(Machine& m, ngpc_record_t* rec, uint8_t op, uint32_t pc,
         const unsigned zz = (sub - 0x40) >> 4;      // 0x40 byte, 0x50 word, 0x60 long
         if (zz > 2) return false;
         commit_wb();
+        m.bs_store = zz < 2; m.bs_long = zz == 2;   // voir Machine::bus_shape
         store(m, rec, e.addr, get_reg_sized(c, r, uint8_t(zz)), size_bytes(uint8_t(zz)));
         base = (zz == 2) ? 6 : 4;
         out_len = len; out_cycles = uint16_t(base + e.extra);
@@ -1077,7 +1092,10 @@ static bool exec_dest(Machine& m, ngpc_record_t* rec, uint8_t op, uint32_t pc,
         }
         if (writes) store(m, rec, e.addr, out, 1);
         out_len = uint8_t(e.len + 1);
-        out_cycles = uint16_t(base + e.extra);
+        /* ⚖️ CONSOLE (vitesse_acces_3) : code en RAM, BIT 7 etats et SET 8, un de plus que le
+         * catalogue. RES, CHG, TSET et les operations de retenue : meme famille, DEDUIT.
+         * SET depuis la cartouche est exact sans. BIOS : non mesure, laisse au catalogue. */
+        out_cycles = uint16_t(base + (m.bus_sim && Machine::bus_is_ram(pc) ? 1u : 0u) + e.extra);
         return true;
     }
 
