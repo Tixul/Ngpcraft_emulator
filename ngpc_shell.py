@@ -2249,20 +2249,44 @@ class SettingsPage(QWidget):
             lambda b: (self._settings.setValue("input/gamepad", b), self.changed.emit()))
         self._lbl_pad = QLabel()
         v.addWidget(_row(self._lbl_pad, self._pad_box))
-        # Which XInput controller drives the SELECTED player (1-4). P1=1, P2=2 by
+        # Which controller drives the SELECTED player (1-4). P1=1, P2=2 by
         # default, so two players can each hold their own pad.
         self._pad_idx_spin = QSpinBox(); self._pad_idx_spin.setRange(1, 4)
         self._pad_idx_spin.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._pad_idx_spin.setValue(cfg.player_pad_index(self._settings, self._ctrl_player) + 1)
         self._pad_idx_spin.valueChanged.connect(
             lambda v: (cfg.set_player_pad_index(self._settings, self._ctrl_player, v - 1),
+                       self._open_pad_probe(), self._refresh_pad_state(),
                        self.changed.emit()))
         self._lbl_pad_idx = QLabel()
         v.addWidget(_row(self._lbl_pad_idx, self._pad_idx_spin))
         self._pad_state = QLabel(); self._pad_state.setObjectName("hint")
         v.addWidget(self._pad_state)
+        # One field per console button, then the emulator functions a pad can hold.
+        self._padmap_hint = QLabel(); self._padmap_hint.setObjectName("hint")
+        self._padmap_hint.setWordWrap(True)
+        v.addWidget(self._padmap_hint)
+        self._padbtns: dict[str, cfg.PadCaptureButton] = {}
+        self._pad_labels: list[tuple[QLabel, str]] = []
+        for action in ngpc_input.PAD_ACTIONS:
+            btn = cfg.PadCaptureButton()
+            btn.setObjectName("ghost"); btn.setMinimumWidth(180)
+            btn.captured.connect(lambda token, act=action: self._bind_pad(act, token))
+            btn.started.connect(self._begin_pad_capture)
+            self._padbtns[action] = btn
+            lab = QLabel()
+            self._pad_labels.append(
+                (lab, cfg.HOTKEY_NAMES.get(action, f"btn_{action.lower()}")))
+            v.addWidget(_row(lab, btn))
+        self._pad_restore = QPushButton(); self._pad_restore.setObjectName("ghost")
+        self._pad_restore.clicked.connect(self._restore_pad)
+        v.addWidget(self._pad_restore)
+        # Reads the pad fast enough to catch a tap, and only while a field waits for one.
+        self._pad_grab = QTimer(self)
+        self._pad_grab.setInterval(15)
+        self._pad_grab.timeout.connect(self._feed_pad_capture)
         # A pad can be plugged in while this page is open, so the readout polls.
-        self._pad_probe = ngpc_input.make_pad(0)
+        self._open_pad_probe()
         self._pad_timer = QTimer(self)
         self._pad_timer.timeout.connect(self._refresh_pad_state)
         self._pad_timer.start(1000)
@@ -2291,7 +2315,48 @@ class SettingsPage(QWidget):
             # Reading the mask is what updates `connected`; the value is discarded.
             self._pad_probe.poll()
             key = "pad_on" if self._pad_probe.connected else "pad_off"
-        self._pad_state.setText(cfg.tr(lang, key))
+        text = cfg.tr(lang, key)
+        if self._pad_probe.connected and self._pad_probe.family == ngpc_input.RAW:
+            text += " — " + cfg.tr(lang, "pad_raw")
+        self._pad_state.setText(text)
+        self._show_pad_map()         # the family may have changed with the pad
+
+    def _open_pad_probe(self) -> None:
+        """Watch the pad that drives the SELECTED player, not always the first one."""
+        self._pad_probe = ngpc_input.make_pad(
+            cfg.player_pad_index(self._settings, self._ctrl_player))
+
+    def _show_pad_map(self) -> None:
+        current = cfg.pad_map(self._settings, self._ctrl_player, self._pad_probe.family)
+        for action, btn in self._padbtns.items():
+            btn.set_tokens(current[action])
+
+    def _begin_pad_capture(self) -> None:
+        # Clicking a second field while the first waits: only one can win the press.
+        # (The first already cancelled itself on losing focus.)
+        self._pad_grab.start()
+
+    def _feed_pad_capture(self) -> None:
+        waiting = [b for b in self._padbtns.values() if b.grabbing]
+        if not waiting:
+            self._pad_grab.stop()
+            return
+        self._pad_probe.poll()
+        for btn in waiting:
+            btn.feed(self._pad_probe.tokens)
+
+    def _bind_pad(self, action: str, token: str) -> None:
+        cfg.bind_pad(self._settings, self._ctrl_player, self._pad_probe.family,
+                     action, token)
+        self._settings.sync()
+        self._show_pad_map()
+        self.changed.emit()
+
+    def _restore_pad(self) -> None:
+        cfg.reset_pad_map(self._settings, self._ctrl_player, self._pad_probe.family)
+        self._settings.sync()
+        self._show_pad_map()
+        self.changed.emit()
 
     # -- Hotkeys (rebindable; this panel used to be a read-only cheat sheet)
     def _hotkeys_panel(self) -> QWidget:
@@ -2352,6 +2417,11 @@ class SettingsPage(QWidget):
         self._pad_idx_spin.setValue(
             cfg.player_pad_index(self._settings, self._ctrl_player) + 1)
         self._pad_idx_spin.blockSignals(False)
+        for btn in self._padbtns.values():
+            if btn.grabbing:
+                btn.cancel()          # it was waiting on the other player's pad
+        self._open_pad_probe()
+        self._refresh_pad_state()
 
     def _restore_keys(self) -> None:
         defaults = cfg._default_keys(self._ctrl_player)
@@ -2630,6 +2700,12 @@ class SettingsPage(QWidget):
         for i, hz in enumerate(cfg.TURBO_RATES):
             self._turbo_rate.setItemText(i, t("turbo_hz").format(n=hz))
         self._pad_hint.setText(t("gamepad_hint")); self._lbl_pad.setText(t("gamepad"))
+        self._padmap_hint.setText(t("padmap_hint"))
+        self._pad_restore.setText(t("padmap_restore"))
+        for lab, key in self._pad_labels:
+            lab.setText(t(key))
+        for btn in self._padbtns.values():
+            btn.set_prompt(t("press_pad"))
         # These two used to be a hardcoded `"Joueur" if french else "Player"` in the
         # code -- a translation no translator could ever reach, invisible to the lang
         # files, and wrong in every other language. Same route as everything else now.
@@ -3620,6 +3696,7 @@ class PlayPage(QWidget):
         self._pad = ngpc_input.make_pad(0)
         self._pad_on = True                # the setting; the pad may still be absent
         self._pad_held = 0                 # controller mask, merged with `self.held`
+        self._pad_actions: frozenset[str] = frozenset()   # emulator functions it holds
         self._turbo_mask = 0               # joypad bits that autofire while held
         self._turbo_hz = 10
         self._frame = 0                    # free-running EMULATED frame counter
@@ -4080,6 +4157,7 @@ class PlayPage(QWidget):
         self._bindings = cfg.key_bindings(self._settings, self._player)
         self._pad = ngpc_input.make_pad(
             cfg.player_pad_index(self._settings, self._player))
+        self._pad.set_maps(cfg.pad_maps(self._settings, self._player))
         self._hotkeys = cfg.hotkey_bindings(self._settings)
         self._refresh_toolbar_tips()      # a rebind must not leave the bar naming the old key
         self._turbo_mask = cfg.turbo_mask(self._settings)
@@ -5516,6 +5594,19 @@ class PlayPage(QWidget):
         """Refresh the controller mask. Cheap when no pad is plugged in -- XInputPad
         rate-limits the probe itself (querying an empty slot is slow)."""
         self._pad_held = self._pad.poll() if self._pad_on else 0
+        now = self._pad.actions if self._pad_on else frozenset()
+        before, self._pad_actions = self._pad_actions, now
+        if now == before:
+            return
+        # Same handlers as the keyboard's hotkeys, on the same edges. A release always
+        # counts -- unplugging a pad mid-rewind must end the rewind -- but a press under
+        # the pause menu does not: rewinding would un-pause the game behind it.
+        for action in ngpc_input.PAD_HOTKEYS:
+            if action in before and action not in now:
+                if action in cfg.HOLD_HOTKEYS:
+                    self._release_actions()[action]()
+            elif action in now and action not in before and not self._menu_open:
+                self._hotkey_actions()[action]()
 
     def _joypad_byte(self) -> int:
         """What the console should see on 0xB0 for THIS frame: keyboard and

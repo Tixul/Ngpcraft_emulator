@@ -17,6 +17,8 @@ from PyQt6.QtCore import Qt, QSettings, pyqtSignal
 from PyQt6.QtGui import QKeySequence
 from PyQt6.QtWidgets import QPushButton
 
+import ngpc_input
+
 SETTINGS_ORG = "NgpCraft"
 SETTINGS_APP = "Emulator"
 
@@ -758,13 +760,53 @@ def turbo_mask(s: QSettings) -> int:
 
 # --- gamepad --------------------------------------------------------------
 def gamepad_enabled(s: QSettings) -> bool:
-    """Read an XInput controller alongside the keyboard. On by default: a pad
+    """Read a game controller alongside the keyboard. On by default: a pad
     that is not plugged in costs one cheap poll and changes nothing."""
     return bool(s.value("input/gamepad", True, type=bool))
 
 
+# A mapping is stored per player AND per pad family (see ngpc_input: a named pad and
+# an unknown one do not number their buttons alike), as space-separated tokens.
+# Absent = the default; empty = deliberately unassigned.
+def _pad_key(player: int, family: str, action: str) -> str:
+    return f"input/padmap_p{player}/{family}/{action}"
+
+
+def pad_map(s: QSettings, player: int, family: str) -> dict[str, tuple[str, ...]]:
+    """{action -> pad tokens} for `player` on that family of pad."""
+    out = ngpc_input.default_map(family)
+    for action in out:
+        key = _pad_key(player, family, action)
+        if s.contains(key):
+            out[action] = tuple(str(s.value(key, "", type=str) or "").split())
+    return out
+
+
+def pad_maps(s: QSettings, player: int = 1) -> dict[str, dict[str, tuple[str, ...]]]:
+    return {f: pad_map(s, player, f) for f in ngpc_input.FAMILIES}
+
+
+def bind_pad(s: QSettings, player: int, family: str, action: str, token: str) -> None:
+    """Make `token` drive `action`, and nothing else. "" leaves the action unassigned.
+
+    The control is TAKEN from whatever had it: one press that is both console A and
+    'load state' is never what someone rebinding a button meant."""
+    current = pad_map(s, player, family)
+    if token:
+        for other, toks in current.items():
+            if other != action and token in toks:
+                s.setValue(_pad_key(player, family, other),
+                           " ".join(x for x in toks if x != token))
+    s.setValue(_pad_key(player, family, action), token)
+
+
+def reset_pad_map(s: QSettings, player: int, family: str) -> None:
+    for action in ngpc_input.PAD_ACTIONS:
+        s.remove(_pad_key(player, family, action))
+
+
 def player_pad_index(s: QSettings, player: int = 1) -> int:
-    """Which XInput controller (0-3) drives `player`. Default P1=0, P2=1, so two
+    """Which controller (0-3) drives `player`. Default P1=0, P2=1, so two
     players can each use their own pad. Overridable per player."""
     return int(s.value(f"input/pad_index_p{player}", player - 1, type=int))
 
@@ -912,6 +954,77 @@ class KeyCaptureButton(QPushButton):
                 self.captured.emit(self._key)   # persist the NEW code (see class docstring)
             return
         super().keyPressEvent(event)
+
+
+class PadCaptureButton(QPushButton):
+    """Click -> prompt -> the next control pressed on the PAD becomes the binding.
+
+    The owner feeds it pad readings through `feed()` while `grabbing`. Whatever is
+    already down when the capture starts is ignored until it is let go: some unknown
+    pads rest with a trigger axis at full deflection, and it would win every time.
+    Escape cancels; Delete or Backspace leaves the action unassigned."""
+
+    captured = pyqtSignal(str)   # the token, "" = unassigned
+    started = pyqtSignal()
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.grabbing = False
+        self._prompt = ""
+        self._tokens: tuple[str, ...] = ()
+        self._rest: frozenset[str] | None = None
+        self.clicked.connect(self._begin)
+
+    def set_prompt(self, prompt: str) -> None:
+        self._prompt = prompt
+
+    def set_tokens(self, tokens: tuple[str, ...]) -> None:
+        self._tokens = tuple(tokens)
+        if not self.grabbing:
+            self._render()
+
+    def _render(self) -> None:
+        self.setText(" / ".join(ngpc_input.token_name(x) for x in self._tokens) or "—")
+
+    def _begin(self) -> None:
+        self.grabbing = True
+        self._rest = None
+        self.setText(self._prompt)
+        self.setFocus()
+        self.started.emit()
+
+    def cancel(self) -> None:
+        self.grabbing = False
+        self._render()
+
+    def _finish(self, token: str) -> None:
+        self.grabbing = False
+        self._render()                  # the owner repaints with the new tokens
+        self.captured.emit(token)
+
+    def feed(self, tokens: frozenset[str]) -> None:
+        if not self.grabbing:
+            return
+        if self._rest is None:
+            self._rest = tokens
+            return
+        fresh = tokens - self._rest
+        self._rest = self._rest & tokens
+        if fresh:
+            self._finish(sorted(fresh)[0])
+
+    def keyPressEvent(self, event) -> None:  # type: ignore[override]
+        if not self.grabbing:
+            super().keyPressEvent(event)
+        elif event.key() == int(Qt.Key.Key_Escape):
+            self.cancel()
+        elif event.key() in (int(Qt.Key.Key_Delete), int(Qt.Key.Key_Backspace)):
+            self._finish("")
+
+    def focusOutEvent(self, event) -> None:  # type: ignore[override]
+        if self.grabbing:
+            self.cancel()
+        super().focusOutEvent(event)
 
 
 # --- localization ---------------------------------------------------------

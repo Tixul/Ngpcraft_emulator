@@ -111,15 +111,15 @@ Games go in `sdmc:/switch/ngpcraft/roms/`. Installation, the SD card layout and 
 - **Controller support (beta, not yet hardware-tested)** — cross-platform game pads via
   SDL2 (Xbox, PlayStation, Nintendo and generic pads on Windows / macOS / Linux),
   one per player, alongside the keyboard, plus **turbo / autofire** on A and B at 5–20
-  presses per second. ⚠️ *The button mapping has not been validated on a real controller
-  yet — see [Known issues](#known-issues).*
+  presses per second. Every button can be remapped, and rewind, fast-forward, save state
+  and load state can be put on the pad. ⚠️ *Not yet validated on a real controller — see [Known issues](#known-issues).*
 - **Two players & link cable** — the NGPC link cable is emulated end to end: play two
   consoles **on one PC** (a second window), over your **LAN**, or **online** (a built-in
   lobby, or share a direct address). Each player has their own controls. And when the ping
   is what hurts, **🪞 mirror mode** keeps the match at full speed by sending only the
   controller bytes. The cable also reaches a **Dreamcast running in Flycast**, for the
   games that talk to a Dreamcast game. See [Two players & link](#two-players--link-cable).
-- **Fully remappable** — console buttons *and* every in-game hotkey, with a warning when
+- **Fully remappable** — console buttons (keyboard *and* controller) *and* every in-game hotkey, with a warning when
   a binding would collide. The console buttons are bound **on a picture of the console**:
   each field sits next to the button it drives, so you pick the D-pad's *left* rather than
   a row labelled "Left".
@@ -795,11 +795,17 @@ panels detect that and say so instead of letting you wonder.
 
 **Controller (beta)** (Settings ▸ Controls) — a game pad is read alongside the keyboard
 via **SDL2**, so it works on Windows, macOS and Linux and with most brands (Xbox,
-PlayStation, Nintendo, generic). The d-pad *and* left stick move, A/X and B/Y are the two
-console buttons, Start or Back is Option. Player 1 uses controller 1, player 2 controller 2
-(the *Controller #* selector). Requires `pygame`; without it, Windows falls back to XInput
-and elsewhere the keyboard is unaffected. ⚠️ **Not yet validated on real hardware** — the
-button mapping may need adjusting; please report what your controller does.
+PlayStation, Nintendo, generic). By default the d-pad *and* left stick move, A/X and B/Y
+are the two console buttons, Start or Back is Option. Player 1 uses controller 1, player 2
+controller 2 (the *Controller #* selector). Requires `pygame`; without it, Windows falls back
+to XInput and elsewhere the keyboard is unaffected.
+
+To change the layout, click a field in the same panel, then press the button, trigger or stick
+direction you want; Esc cancels, Delete leaves it unassigned. A control already in use moves to
+the new field. **Rewind** and **fast-forward** (held), **save state** and **load state** can be
+assigned too; they start unassigned. Each player has their own layout, and a pad SDL does not
+recognise keeps a separate one, with its buttons shown by number. ⚠️ **Not yet validated on
+real hardware** — please report what your controller does.
 
 **Turbo** — A and B can autofire while held, at 5 / 10 / 15 / 20 presses per second. The
 rate is counted in *console frames*, so it stays the same under fast-forward.
@@ -1618,7 +1624,7 @@ tool, not a deterministic TAS engine.
   pad backend (Windows/macOS/Linux, most brands) is wired up and degrades safely when no
   pad is present, but it has **not been tested with a physical controller** — the default
   button mapping (A/X→A, B/Y→B, Start/Back→Option, d-pad + left stick → directions) may
-  need adjusting per model. Treat it as **beta / awaiting validation**; reports of what
+  not suit every model, in which case remap it in Settings ▸ Controls. Treat it as **beta / awaiting validation**; reports of what
   your controller actually does are welcome.
 - **The monochrome NGP is a restricted K2GE, not a K1GE.** The console-type byte, the absent
   colour palette and the eight-grey resolution are modelled, and games that check the machine
