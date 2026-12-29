@@ -4981,6 +4981,10 @@ class PlayPage(QWidget):
         if aux:
             st = native.AuxState.from_buffer_copy(body[cpu_len:cpu_len + aux_len])
             self.machine.set_aux_state(st)
+        else:                       # v1: no such block, so nothing says the state is old
+            st = self.machine.aux_state()
+            st.wd_vint = 0          # "older than the watchdog": see ngpc_set_aux_state
+            self.machine.set_aux_state(st)
         # ...and the cable after the image for the same shape of reason: SC0MOD/BR0CR
         # live in the image and decide how fast a byte shifts.
         if link:

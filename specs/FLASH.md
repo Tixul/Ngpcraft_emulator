@@ -259,10 +259,22 @@ into the game's own code and the next erase takes 8 KiB of it:
   and is allowed through: growing is free, the space above the image is erased `0xFF`;
 * the number must name a save block on **exactly one** of the three cards.
 
-⚠️ **Still guesswork: the card byte at POWER-ON.** Until the game asks for its first save
-we have nothing to go on, and `auto` presents every sub-2 MiB cart as 16 Mbit
-(`ngpc_settings.flash_capacity_bytes`). A game that reads `0x6C58` for itself before ever
-saving would read the wrong card. Saying so rather than pretending the question is closed.
+**The card byte at POWER-ON** comes from the file (`ngpc_settings.flash_capacity_bytes`):
+exactly 512 KiB / 1 MiB / 2 MiB is presented as a 4 / 8 / 16 Mbit card, an odd size as
+16 Mbit. Until 2026-12-28 every sub-2 MiB cart was presented as 16 Mbit, so a homebrew that
+reads `0x6C58` to choose its save block saved at `0x1FA000` and its 512 KiB file grew to
+2 MiB (user report). Three rules make the smaller start safe:
+
+* an erase or a program **past the end** of the presented card, wherever it falls, moves up
+  to the smallest card that has the address (the space above is already erased `0xFF`);
+* a `.flash` holding data past the end re-presents the bigger card before the game boots
+  (`NativeSession._present_the_chip_the_save_needs`): the ROM file did not grow in that mode;
+* a save block of the presented card restates the card byte, because an older save state
+  brings the previous one back with its RAM.
+
+⚠️ Still a guess, and it can only be one: a cart whose chip is bigger than its file, and that
+reads `0x6C58` before its first save, is told the smaller card.
+`tests/test_flash_auto_size.py` pins all of this.
 The manual **Flash size** setting stays as an override; it should no longer be needed.
 
 ### Cross-checks

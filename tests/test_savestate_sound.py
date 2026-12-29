@@ -266,7 +266,7 @@ class ShellSavestateReaderTests(unittest.TestCase):
         machine -- it only has to prove it ACCEPTS the generation and lands the image at
         the right offset, which is precisely what a missed magic breaks."""
         import ngpc_native
-        from core.native import CpuState
+        from core.native import AuxState, CpuState
 
         written: dict[int, bytes] = {}
 
@@ -280,8 +280,13 @@ class ShellSavestateReaderTests(unittest.TestCase):
             def set_cpu(self, cpu):
                 self.restored_pc = cpu.pc
 
+            def aux_state(self):
+                live = AuxState()
+                live.wd_vint = 0x00400000       # the running machine knows the watchdog
+                return live
+
             def set_aux_state(self, st):
-                pass
+                self.restored_wd_vint = st.wd_vint
 
             def set_link_state(self, st):
                 pass
@@ -298,6 +303,8 @@ class ShellSavestateReaderTests(unittest.TestCase):
             self.fail(f"ngpc_native.load_state refused {magic.decode()}: {e}")
         self.assertEqual(rec.restored_pc, 0x00201234,
                          f"{magic.decode()}: headless reader misread the CPU")
+        if magic == b"NGPCST01":        # no such block in the file: say it is an old state
+            self.assertEqual(rec.restored_wd_vint, 0)
         image = written.get(0)
         self.assertIsNotNone(image, f"{magic.decode()}: headless reader wrote no image")
         self.assertEqual(len(image), STATE_MEM_LEN,

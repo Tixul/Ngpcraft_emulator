@@ -792,6 +792,39 @@ static void deliver_intwd(ngpc::Machine& m) {
  * where a starve hides -- and answer whether this ends the batch. It only does
  * for a caller that asked for a gate; by default this is a diagnostic and the
  * ROM keeps running, because that is what the console does. */
+/* ⚡ L'ACCES DU PROCESSEUR PRINCIPAL A LA RAM DU Z80 (0x7000-0x7FFF) ARRETE LE Z80.
+ *
+ * K1SoundSim 3.3.1 : l'acces leve une demande de bus ; le Z80 finit son cycle memoire
+ * en cours, lache le bus, et le principal attend cet accord. Z80 en reset : la RAM est
+ * libre, personne n'attend. CONSOLE (NGPC, 29/12/2026, ROM hw_test_z80bus, 17 formes
+ * d'acces x 3 programmes Z80, deux passes) :
+ *   - LE Z80 PERD 4 + 4 x cycles de bus : 8 pour un octet ou un mot pair, 12 pour un long
+ *     ou un mot impair, en lecture comme en ecriture, quoi qu'il fasse, LDIR compris ;
+ *   - LE PRINCIPAL ATTEND la fin du cycle memoire du Z80 : +5,3 a +9 par acces espace,
+ *     +7 par lecture de bloc, +2,5 par ecriture de bloc (l'iteration a 6 cycles de bus
+ *     libres, qui en absorbent autant) ;
+ *   - temoins (RAM de travail, 0xBC) : 0.
+ * Sans la perte du Z80, son pilote allait trop vite pendant les envois de morceaux :
+ * Crush Roller s'eteignait (retour 37).
+ *
+ * L'ATTENTE SE COMPTE AU CYCLE MEMOIRE PRES (z80_to_mcycle_end), ET IL LE FAUT : Densetsu
+ * no Ogre Battle Gaiden perd sa musique 0 fois sur 32 ou 31 fois sur 32 selon que chaque
+ * acces attend 2 clocks de moins ou de plus. Non modelises, faute de mesure : la
+ * micro-DMA, et l'ecriture en rafale par du code en RAM (+9 a +12 sur console, +5 a +7 ici).
+ *
+ * Rend les cycles deja donnes au Z80 (il a fallu l'amener a l'instant de l'acces). */
+static uint32_t z80_bus_request(ngpc::Machine& m, ngpc_record_t* rec, bool block_write) {
+    constexpr int32_t kGrant = 2, kBlockIdle = 6;
+    const uint32_t bus = 4u * m.bs_zc;
+    const uint32_t before = rec->cycles > bus ? rec->cycles - bus : 0u;
+    ngpc::z80_tick(m, before);
+    int32_t wait = ngpc::z80_to_mcycle_end(m) + kGrant;
+    if (block_write) wait = wait > kBlockIdle ? wait - kBlockIdle : 0;
+    m.z80.cycle_credit -= int32_t(4u * m.bs_za + bus);
+    rec->cycles = uint16_t(rec->cycles + uint32_t(wait) * m.bs_za);
+    return before;
+}
+
 static bool note_watchdog(ngpc::Machine& m, ngpc_summary_t& s, uint32_t pc) {
     m.note_violation(NGPC_HW_WATCHDOG, pc, m.watchdog_period());
     if (m.hw_guard_stop & NGPC_HW_WATCHDOG) {
@@ -936,7 +969,7 @@ NGPC_API int ngpc_run(ngpc_t* h, uint32_t max_instrs,
         if (m->coverage_on) m->note_exec(pc_before);
         const uint32_t sp_before = m->callstack_on ? m->cpu.regs[7] : 0u;
         m->fetch_window = pc_before;   // fetch bytes read in read8() get the cheap cart cost
-        m->bs_active = m->bus_sim; m->bs_d = 0; m->bs_dr = m->bs_dw = 0; m->bs_last = 0xFFFFFFFFu;
+        m->bs_active = m->bus_sim; m->bs_d = 0; m->bs_dr = m->bs_dw = m->bs_za = m->bs_zc = 0; m->bs_last = 0xFFFFFFFFu;
         const uint8_t st = ngpc::step(*m, rec);
         if (m->callstack_on) m->note_control_flow(pc_before, sp_before);
 
@@ -1338,6 +1371,8 @@ settled:
          * interrupt is taken between two slices -- then the handler runs, as on
          * the console). */
         const bool slice_not_counted = m->block_slice_paused;
+        const uint32_t z80_done = (m->bs_za && m->z80.running)
+            ? z80_bus_request(*m, rec, m->cycles_already_measured && m->bs_zdir) : 0u;
         m->cycles_already_measured = false;
         m->block_transfer_ran = false;
         m->block_slice_paused = false;
@@ -1357,7 +1392,7 @@ settled:
         m->rtc_step(rec->cycles);
         m->timer_tick(rec->cycles);
         m->serial_tick(rec->cycles);
-        z80_tick(*m, rec->cycles);
+        z80_tick(*m, rec->cycles - z80_done);
         m->apu.tick(rec->cycles);
         if (m->watchdog_tick(rec->cycles) && note_watchdog(*m, s, pc_before)) break;
 
@@ -2928,6 +2963,7 @@ NGPC_API void ngpc_get_aux_state(ngpc_t* h, ngpc_aux_state_t* out) {
         out->timer_clock[i] = (i == 0) ? m->prescaler_clock : 0u;   /* TMR8-005 */
     }
     out->timer_clock[1]     = m->k2ge_pack();
+    out->timer_clock[2]     = z.last;                /* the Z80 instruction in progress */
     out->to3_half_periods   = m->to3_half_periods;
     out->ti0_pending_pulses = m->ti0_pending_pulses;
     out->irq_pending        = m->irq_pending;
@@ -2935,9 +2971,38 @@ NGPC_API void ngpc_get_aux_state(ngpc_t* h, ngpc_aux_state_t* out) {
     out->frame_count        = m->frame_count;
     out->cycle_residue      = m->cycle_residue;
     out->biu_debt           = m->bus_sim ? m->bus_pack() : uint32_t(m->biu_debt);
-    out->wd_vint            = (m->watchdog_cycles & 0x003FFFFFu)
+    out->wd_vint            = (m->watchdog_cycles & 0x003FFFFFu) | 0x00400000u
                             | (m->vint_done ? 0x40000000u : 0u)
                             | (m->watchdog_enabled ? 0u : 0x80000000u);
+}
+
+/* INTERRUPT FRAMES OF A STATE OLDER THAN 15/12 (INT-601). They were pushed PC on top, SR
+ * above it; RETI now reads SR on top. A state taken inside an interrupt -- most of them:
+ * the shells stop at a frame's end, where VBlank has just been accepted -- returned to a
+ * nonsense address (Fatal Fury: 0x42_0020 for PC 0x20013E, SR 0x8842).
+ *
+ * The frame is recognised, not assumed: a PC that points at code, then an SR with SYSM and
+ * MAX set, bit 10 clear and a LOWER interrupt mask than the one in force. The search ends when the mask
+ * is back to 0 in the program itself; a frame that returns into the BIOS may sit on the
+ * frame of the SWI that called it, so it goes on by one. */
+static void swap_old_interrupt_frames(ngpc::Machine* m) {
+    const auto code = [](uint32_t pc) {
+        return (pc >= 0x200000u && pc < 0x400000u) || (pc >= 0x800000u && pc < 0xA00000u) ||
+               (pc >= 0xFF0000u && pc < 0x1000000u) || (pc >= 0x4000u && pc < 0x7000u);
+    };
+    unsigned level = m->cpu.iff_level;
+    bool in_bios = m->cpu.pc >= 0xFF0000u;
+    for (uint32_t a = m->cpu.regs[NGPC_XSP]; a >= 0x4000u && a + 6u <= 0x6C00u && (level || in_bios); ) {
+        uint8_t* f = &m->mem[a];
+        const uint32_t pc = f[0] | (uint32_t(f[1]) << 8) | (uint32_t(f[2]) << 16) | (uint32_t(f[3]) << 24);
+        const unsigned mask = (f[5] >> 4) & 7u;
+        if (!code(pc) || (f[5] & 0x8Cu) != 0x88u || (level ? mask >= level : mask != 0)) { a += 1; continue; }
+        const uint8_t lo = f[4], hi = f[5];
+        for (int i = 3; i >= 0; --i) f[i + 2] = f[i];
+        f[0] = lo; f[1] = hi;
+        level = mask; in_bios = pc >= 0xFF0000u;
+        a += 6;
+    }
 }
 
 NGPC_API int ngpc_set_aux_state(ngpc_t* h, const ngpc_aux_state_t* in) {
@@ -3044,6 +3109,7 @@ NGPC_API int ngpc_set_aux_state(ngpc_t* h, const ngpc_aux_state_t* in) {
     m->to3_half_periods   = in->to3_half_periods;
     m->prescaler_clock    = in->timer_clock[0];   /* TMR8-005: the shared prescaler */
     m->k2ge_unpack(in->timer_clock[1]);           /* C.OVR and the store pairing */
+    z.last                = in->timer_clock[2];
     m->ti0_pending_pulses = in->ti0_pending_pulses;
     m->irq_pending        = in->irq_pending;
     m->block_resume_pc = 0xFFFFFFFFu;   /* CPU-508: no LDIR half way through */
@@ -3060,6 +3126,21 @@ NGPC_API int ngpc_set_aux_state(ngpc_t* h, const ngpc_aux_state_t* in) {
     m->watchdog_cycles    = in->wd_vint & 0x003FFFFFu;
     m->vint_done          = (in->wd_vint & 0x40000000u) ? 1 : 0;
     m->watchdog_enabled   = (in->wd_vint & 0x80000000u) == 0;
+    /* A STATE OLDER THAN THE WATCHDOG (15/12) holds WDMOD = 00: the cores of that time
+     * never wrote the F0 the BIOS hands over. Taken literally that is an armed watchdog
+     * with the SHORTEST period, 2^16 clocks, under one frame: the console switched itself
+     * off as soon as the state was loaded. Give it back what the BIOS leaves. Bit 22 says
+     * the state knows about the watchdog; there, 00 is what the program wrote. (WDTE = 0 in
+     * a register that WAS written, 14 around the BIOS flash calls: it had been switched off,
+     * and a later 4E in WDCR only clears the counter.)
+     * The interrupt frames of that time are the other way round too. */
+    if (in->wd_vint == 0 && !(m->mem[kWatchdogModeIo] & 0x80)) {
+        swap_old_interrupt_frames(m);
+        if (m->mem[kWatchdogModeIo] || m->mem[kWatchdogIo] == kWatchdogDisableCode)
+            m->watchdog_enabled = false;
+        else
+            m->mem[kWatchdogModeIo] = 0xF0;
+    }
     /* 🖼️ LINE 0's VIDEO REGISTERS. They are latched into `raster_log[0]` as the PREVIOUS
      * frame wraps (advance_raster), and the log is not in a snapshot -- so the first
      * frame after any restore drew its top line with the registers of whatever ran

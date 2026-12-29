@@ -40,6 +40,7 @@ void Z80::reset() {
     int_pending = false;
     cycle_credit = 0;
     executed = 0;
+    last = 0;
     trapped = false;
     trap_pc = trap_opcode = trap_prefix = 0;
     /* `running` is NOT cleared here: it is the main CPU that holds the Z80 in
@@ -294,6 +295,7 @@ struct Ctx {
 unsigned exec_cb(Ctx& x) {
     Z80& z = x.z;
     const uint8_t op = x.fetch8();
+    z.last |= uint32_t(op) << 8;
     const unsigned kind = op >> 6;
     const unsigned bit = (op >> 3) & 7;
     const unsigned r = op & 7;
@@ -335,6 +337,7 @@ unsigned exec_ed(Ctx& x) {
     Machine& m = x.m;
     Z80& z = x.z;
     const uint8_t op = x.fetch8();
+    z.last |= uint32_t(op) << 8;
 
     switch (op) {
         case 0x44: case 0x4C: case 0x54: case 0x5C:                 // NEG
@@ -546,6 +549,7 @@ unsigned exec_index(Ctx& x, uint8_t prefix) {
     Z80& z = x.z;
     uint16_t& xy = (prefix == 0xDD) ? z.ix : z.iy;
     const uint8_t op = x.fetch8();
+    z.last |= uint32_t(op) << 8;
 
     auto xy_h = [&]() { return uint8_t(xy >> 8); };
     auto xy_l = [&]() { return uint8_t(xy); };
@@ -654,10 +658,11 @@ unsigned exec_index(Ctx& x, uint8_t prefix) {
 unsigned exec_one(Machine& m, Z80& z) {
     Ctx x{m, z};
 
-    if (z.halted) return 4;                        // parked until an interrupt
+    if (z.halted) { z.last = 0; return 4; }        // parked until an interrupt
 
     const uint16_t pc0 = z.pc;
     const uint8_t op = x.fetch8();
+    z.last = op;
     z.r = uint8_t((z.r & 0x80) | ((z.r + 1) & 0x7F));
 
     /* The 8-bit load block: 0x40..0x7F is `LD r,r'` in its entirety, except 0x76
@@ -975,6 +980,7 @@ void z80_tick(Machine& m, uint32_t main_cycles) {
             z80_write(m, --z.sp, uint8_t(z.pc >> 8));
             z80_write(m, --z.sp, uint8_t(z.pc));
             z.pc = 0x0066;
+            z.last = 1u << 24;
             cost = 11;
         } else if (z.int_pending && z.iff1) {
             /* The maskable interrupt: timer 3 of the MAIN cpu drives it (SNK,
@@ -997,6 +1003,7 @@ void z80_tick(Machine& m, uint32_t main_cycles) {
             } else {
                 z.pc = 0x0038;                 /* modes 0 and 1 both land here */
             }
+            z.last = 1u << 24;
             cost = 13;
         } else {
             cost = exec_one(m, z);
@@ -1004,8 +1011,77 @@ void z80_tick(Machine& m, uint32_t main_cycles) {
             ++z.executed;
         }
 
+        z.last |= cost << 16;
         z.cycle_credit -= int32_t(cost) * int32_t(kZ80ClockDivider);
     }
+}
+
+/* The machine cycles of an instruction, in T-states, as the Zilog manual lists them
+ * (`jr e` = 12 (4,3,5)). One digit each, first cycle leftmost: 435 reads 4,3,5. */
+static uint32_t machine_cycles(uint32_t last) {
+    const uint8_t op = uint8_t(last), op2 = uint8_t(last >> 8);
+    const unsigned t = (last >> 16) & 0xFF;
+    if (last >> 24) return t == 11 ? 533 : 733;                    /* NMI, INT */
+    if (op == 0xCB) return t == 8 ? 44 : t == 12 ? 444 : 4443;
+    if (op == 0xED) switch (t) {
+        case 8:  return 44;
+        case 9:  return 45;                                        /* LD I,A ... */
+        case 12: return 444;                                       /* IN r,(C) */
+        case 14: return 4433;                                      /* RETN */
+        case 15: return 4443;                                      /* ADC HL,rr */
+        case 18: return 44343;                                     /* RRD */
+        case 20: return 443333;                                    /* LD rr,(nn) */
+        default: {                                                 /* the block moves */
+            const uint32_t once = (op2 & 3) < 2 ? 4435 : (op2 & 3) == 2 ? 4543 : 4534;
+            return t == 21 ? once * 10 + 5 : once;
+        }
+    }
+    if (op == 0xDD || op == 0xFD) {
+        if (op2 == 0xCB) return t == 20 ? 44354 : 443543;
+        if (op2 == 0xE3) return 443435;
+        switch (t) {
+            case 8:  return 44;
+            case 10: return 46;
+            case 11: return 443;
+            case 14: return 4433;
+            case 15: return op2 == 0xE5 ? 4533 : 4443;             /* PUSH xy / ADD xy,rr */
+            case 19: return 44353;
+            case 20: return 443333;
+            default: return 443543;                                /* INC (xy+d) */
+        }
+    }
+    switch (t) {
+        case 7:  return 43;
+        case 8:  return 53;                                        /* DJNZ, not taken */
+        case 10: return 433;
+        case 11:
+            if (op == 0xD3 || op == 0xDB) return 434;
+            return op < 0x40 ? 443 : 533;                          /* ADD HL,rr / INC (HL) ; PUSH, RST, RET cc */
+        case 12: return 435;
+        case 13: return op == 0x10 ? 535 : 4333;
+        case 16: return 43333;
+        case 17: return 43433;
+        case 19: return 43435;
+        default: return t;                                         /* 4, 5, 6: a single one */
+    }
+}
+
+int32_t z80_to_mcycle_end(Machine& m) {
+    const Z80& z = m.z80;
+    int32_t left = -z.cycle_credit;                /* to the end of the instruction */
+    if (left < 1) {
+        /* Just ended: the answer comes after the first cycle of the next one. */
+        const uint8_t op = z.halted ? 0 : z80_read(m, z.pc);
+        const bool six  = (op & 0xC7) == 0x03 || op == 0xF9;                /* INC/DEC rr, LD SP,HL */
+        const bool five = op == 0x10 || (op & 0xC7) == 0xC0 || (op & 0xCF) == 0xC5 || (op & 0xC7) == 0xC7;
+        return left + int32_t(kZ80ClockDivider) * (six ? 6 : five ? 5 : 4);
+    }
+    for (uint32_t c = machine_cycles(z.last); c; c /= 10) {
+        const int32_t cycle = int32_t(c % 10) * int32_t(kZ80ClockDivider);
+        if (left <= cycle) break;
+        left -= cycle;
+    }
+    return left;
 }
 
 }  // namespace ngpc

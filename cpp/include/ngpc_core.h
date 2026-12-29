@@ -692,6 +692,7 @@ typedef struct {
      * Vint line follows the window, so both decide what the machine does next and a
      * replay that dropped them would diverge.
      *   bits 0-21  watchdog counter, in clocks (its period is at most 2^22)
+     *   bit  22    set by every core that saves this word (0 = an older state)
      *   bit  30    Vint already raised this frame
      *   bit  31    watchdog DISABLED (0 = armed, as the BIOS hands over) */
     uint32_t wd_vint;
@@ -700,7 +701,8 @@ typedef struct {
     /* --- the timers that pace the sound CPU, and the pending-interrupt mask */
     uint32_t timer_count[4];
     uint32_t timer_clock[4];      /* [0] = the shared prescaler ; [1] = Character Over
-                                   * (Machine::k2ge_pack) ; [2] and [3] unused, 0 */
+                                   * (Machine::k2ge_pack) ; [2] = the Z80 instruction in
+                                   * progress (Z80::last) ; [3] unused, 0 */
     uint32_t to3_half_periods;    /* TO3 is a flip-flop: parity is state  */
     uint32_t ti0_pending_pulses;
     uint64_t irq_pending;

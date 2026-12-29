@@ -1876,9 +1876,10 @@ struct Machine {
      * a TOUS les transferts, donc 29 % trop cher sur toute copie RAM -> RAM ou
      * RAM -> VRAM, c'est-a-dire la plupart de celles que font les jeux.
      *
-     * ⛔ FORME OCTET : 2 cy/octet est DERIVE de la mesure du mot (4 / 2 octets), pas
-     * mesure directement. Il faudrait une rotation `ldirb` a source cartouche pour le
-     * confirmer. Le noter avant de s'appuyer dessus. */
+     * ⚡ FORME OCTET : RIEN. `ldirb` depuis la cartouche = 14,0 par octet sur console, comme
+     * depuis la RAM (hw_test_z80bus ligne D, 29/12/2026). Les 2 cy/octet deduits du mot
+     * etaient faux : l'octet unique tient dans l'iteration, c'est le SECOND acces du mot
+     * qui coute 4. Applique a la seule forme mot (mem_family.cpp). */
     uint32_t block_cart_src_per_byte = 0;
     uint32_t vram_wait = 0;
 
@@ -2167,6 +2168,7 @@ struct Machine {
     mutable bool     bs_active = false;   /* vrai pendant step() seulement */
     mutable uint32_t bs_d = 0;            /* cycles de bus de DONNEE, l'instruction en cours */
     mutable uint32_t bs_last = 0xFFFFFFFFu;
+    mutable uint32_t bs_za = 0, bs_zc = 0, bs_zdir = 0;   /* vers la RAM du Z80 : acces, cycles de bus, sens */
     static inline bool bus_is_8bit(uint32_t f) {
         f &= kAddrMask;
         return (f >= 0x200000u && f <= 0x3FFFFFu) || (f >= 0x800000u && f <= 0x9FFFFFu);
@@ -2182,6 +2184,10 @@ struct Machine {
         bs_last = key;
         bs_d += 4u;
         ++(dir ? bs_dw : bs_dr);
+        if (a >= 0x007000u && a < 0x008000u) {   /* RAM du Z80 : voir z80_bus_request */
+            if (!bs_zc || dir != bs_zdir) ++bs_za;
+            ++bs_zc; bs_zdir = dir;
+        }
         if (k2ge_shared(a) && !in_vblank()) {
             /* ⚡ LE FREIN EST PAR CYCLE DE BUS : un acces 32 bits le paie DEUX fois
              * (ROM vitesse_acces, console 24/12/2026 : 10141 clocks les 512 ecritures

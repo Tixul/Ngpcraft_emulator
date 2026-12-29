@@ -433,9 +433,8 @@ SAVE_ROM, SAVE_SIDECAR, SAVE_BOTH = "rom", "sidecar", "both"
 SAVE_MODES = (SAVE_ROM, SAVE_SIDECAR, SAVE_BOTH)
 
 
-# Cart flash chip capacity. A real flashcart's chip is a standard 4/8/16 Mbit part,
-# often bigger than an under-filled homebrew ROM; a game that saves in the chip's top
-# block needs that block to exist (StarGunner -> block 33, needs a 16 Mbit chip).
+# Cart flash chip capacity: a standard 4/8/16 Mbit part, sometimes bigger than the ROM
+# burned on it. Auto starts from the file's size and lets the game correct it.
 FLASH_AUTO, FLASH_4M, FLASH_8M, FLASH_16M = "auto", "4m", "8m", "16m"
 FLASH_SIZES = (FLASH_AUTO, FLASH_4M, FLASH_8M, FLASH_16M)
 _FLASH_BYTES = {FLASH_4M: 0x080000, FLASH_8M: 0x100000, FLASH_16M: 0x200000}
@@ -447,25 +446,27 @@ def flash_size_setting(s: QSettings) -> str:
 
 
 def flash_capacity_bytes(s: QSettings, rom_bytes: int) -> int:
-    """Resolve the flash chip capacity for a ROM. Explicit setting wins; 'auto' presents
-    any under-filled cart as a full 16 Mbit chip so a game can save in its chip's top block.
-    Never smaller than the ROM.
+    """The flash chip to present AT POWER-ON. An explicit setting wins. Never smaller
+    than the ROM.
 
-    A cart's flash chip is a standard 4/8/16 Mbit part and is very often BIGGER than the ROM
-    image burned onto it -- the game saves in the chip's top block, which can sit far above
-    the ROM. Delta Warp is 512 KB (4 Mbit) of ROM yet programs its record save at ~1 MB
-    offset (an 8 Mbit chip's block); StarGunner reaches block 33 (a 16 Mbit chip). Presenting
-    such a cart at only its ROM size leaves that block missing, the program is a no-op, the
-    game's read-back verify fails, and it shows "SAVE ERROR". So in auto mode ANY cart below
-    16 Mbit is presented as a 16 Mbit chip (top filled with erased 0xFF, exactly like an
-    under-filled flashcart); a full 2 MB ROM is kept as-is."""
+    Auto: a file that is exactly one standard chip (512 KB / 1 MB / 2 MB) IS that chip.
+    The BIOS reports it at 0x6C58, and a homebrew that reads that byte to choose its save
+    block must get the answer a real cartridge of its size gives. It used to be 16 Mbit for
+    everything under 2 MB: such a game then saved at 0x1FA000 and its 512 KB .ngc grew to
+    2 MB (user report, 2026-12-28).
+
+    Some carts do carry a chip bigger than their ROM (Delta Warp: 512 KB on 8 Mbit;
+    StarGunner: block 33 of a 16 Mbit). Nothing in the file says so, but the game does, by
+    erasing or writing past the end: the core then switches to the bigger chip before the
+    erase moves (Machine::flash_adopt_capacity_from_block / _from_save).
+
+    An odd-sized file names no chip, so it keeps the 16 Mbit fallback."""
     mode = flash_size_setting(s)
     if mode in _FLASH_BYTES:
         return max(rom_bytes, _FLASH_BYTES[mode])
-    # auto: an under-filled cart is a small ROM on a (typically 16 Mbit) flash chip.
-    if rom_bytes < 0x200000:
-        return 0x200000
-    return rom_bytes
+    if rom_bytes in _FLASH_BYTES.values():
+        return rom_bytes
+    return max(rom_bytes, _FLASH_BYTES[FLASH_16M])
 
 
 # How a MONOCHROME (NGP) cartridge is run. The NGPC tells a cartridge it is a colour

@@ -699,15 +699,19 @@ Three different things, kept separate:
 
   Which chip a cart carries cannot be read off the ROM image (Delta Warp is 512 KB on an
   8 Mbit part; StarGunner is smaller still on a 16 Mbit one) — a real console reads it off the
-  chip, and a dump has thrown that away. So **Auto** lets the cartridge answer, because it
-  still says which card it is: a game does not hand the BIOS an address, it hands it a **block
+  chip, and a dump has thrown that away. So **Auto** starts from the file — exactly 512 KB,
+  1 MB or 2 MB is presented as a 4, 8 or 16 Mbit chip, which is what a homebrew that reads the
+  card type at `0x6C58` expects; an odd-sized file is presented as 16 Mbit — and then lets the
+  cartridge correct it, because it still says which card it is: a game does not hand the BIOS an address, it hands it a **block
   number** taken from the table for *its* card, and block 17 means an 8 Mbit card whatever we
   were presenting. The emulator reads that number as it goes past and re-presents the chip to
   match, before the erase moves. Homebrew that drives the chip directly is caught the same way,
-  by the address it writes to.
+  by the address it writes to. Any erase or write past the end of the presented chip moves it up
+  to one that has the address.
 
-  The `.ngc` grows to the **chip's** size on first save — not to the size we guessed — so a
-  512 KB cart on an 8 Mbit part becomes a 1 MB file and stays right on every later save. (Use
+  A game that saves inside its own size leaves the `.ngc` at that size. If its save lives on a
+  bigger chip, the file grows to the **chip's** size on first save: a 512 KB cart on an 8 Mbit
+  part becomes a 1 MB file and stays right on every later save. (Use
   **Separate file** to leave the ROM untouched.) Setting the size explicitly (4 / 8 / 16 Mbit)
   is only an override and should no longer be needed.
 
@@ -1632,14 +1636,6 @@ tool, not a deterministic TAS engine.
   K2GE. (The **NEG** inverted-display bit *is* applied on the mono console:
   `tests/test_render_native.py` pins it.) Checked on a handful of titles, not the whole
   corpus.
-- **Cool Boarders Pocket freezes on the end-of-race *REWARD* screen** when **Cart flash size**
-  is **Auto**. That screen saves, and this is a genuine 8 Mbit cartridge that saves in *its
-  own* top block — but Auto presents any under-filled cart as 16 Mbit, which changes the
-  block numbering, sends the erase somewhere else, and leaves the save block never cleared. A
-  flash cell only goes down, so the write can never take, and the BIOS waits for it forever.
-  **Set Cart flash size to 8 Mbit** and it saves and moves on. Auto's rule only recognises a
-  save in the *second* 8 KB block from the top; this game uses the first, so it never
-  self-corrects. Other genuine 8 Mbit carts that save the same way will behave the same.
 - **A save state can carry an old fault back with it.** A state is the whole machine
   including work RAM, so anything a fix corrects *at boot* is restored to its broken value by
   a state captured before the fix. Two known cases, both fixed for a fresh run and both still

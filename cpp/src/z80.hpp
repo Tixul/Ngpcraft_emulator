@@ -125,6 +125,11 @@ struct Z80 {
     int32_t cycle_credit = 0;
     uint64_t executed = 0;
 
+    /* The instruction in progress, for z80_to_mcycle_end: opcode | second opcode << 8 |
+     * T-states << 16 | (NMI/INT acceptance) << 24. Saved with the state: the next access
+     * of the main CPU waits for the end of ITS machine cycle. */
+    uint32_t last = 0;
+
     /* Set when an un-ported opcode is met. LOUD, never silent. */
     bool     trapped = false;
     uint16_t trap_pc = 0;
@@ -137,6 +142,10 @@ struct Z80 {
 /* Advance the Z80 by whatever `main_cycles` of the main CPU are worth. Does
  * nothing while it is held in reset. */
 void z80_tick(Machine& m, uint32_t main_cycles);
+
+/* Main-CPU clocks (1 or more) until the Z80 ends the machine cycle it is in: the only
+ * moment it answers a bus request. */
+int32_t z80_to_mcycle_end(Machine& m);
 
 /* The main CPU wrote one of the three control registers. */
 void z80_control_write(Machine& m, uint32_t address, uint8_t value);

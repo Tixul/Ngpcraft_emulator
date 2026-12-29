@@ -58,9 +58,6 @@ class RunAhead:
         # consoles tuned by two different code paths desynced on frame 2.
         if cfg.cart_wait_states(page._settings):                 # noqa: SLF001
             self.ghost.machine.set_timing_silicon(cfg.CART_FETCH_WAIT, cfg.CART_BIOS_WAIT)
-        self._windows = [(base, page.machine.flash_capacity(chip))
-                         for chip, base in enumerate(CART_BASES)
-                         if page.machine.flash_capacity(chip)]
         self._save_crc = self._save_area_crc()
         self._paused = 0
         self._expect: tuple[int, int] | None = None    # (pad, crc of predicted frame)
@@ -71,15 +68,21 @@ class RunAhead:
         self.ghost.close()
 
     # -- the save area ---------------------------------------------------------
+    def _windows(self) -> list[tuple[int, int]]:
+        """Asked every time: the game's first save can reveal a bigger chip than the one
+        it started on, and its save area moves with it."""
+        capacity = self.page.machine.flash_capacity
+        return [(base, capacity(chip)) for chip, base in enumerate(CART_BASES) if capacity(chip)]
+
     def _save_area_crc(self) -> int:
         crc = 0
-        for base, size in self._windows:
+        for base, size in self._windows():
             top = max(0, size - SAVE_AREA)
             crc = zlib.crc32(self.page.machine.flash_peek(base + top, size - top), crc)
         return crc
 
     def _resync_flash(self) -> None:
-        for base, size in self._windows:
+        for base, size in self._windows():
             top = max(0, size - SAVE_AREA)
             self.ghost.machine.flash_restore(
                 base + top, self.page.machine.flash_peek(base + top, size - top))

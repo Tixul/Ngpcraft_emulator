@@ -267,6 +267,9 @@ CART_CHIP1_BASE = 0x800000
 BIOS_FLASH_CARD_TYPE = 0x006C58
 
 
+STANDARD_CHIPS = (0x080000, 0x100000, 0x200000)      # 4 / 8 / 16 Mbit, there is no fourth
+
+
 def flash_size_code(capacity: int) -> int:
     """1 = 4 Mbit, 2 = 8 Mbit, 3 = 16 Mbit -- the same ladder the core uses."""
     if capacity <= 0x080000:
@@ -524,10 +527,28 @@ class NativeSession:
             # Do NOT quietly start a new game on top of a save we failed to read: that
             # is how a player loses one and never finds out why.
             raise RuntimeError(f"{self.save_path} is not a usable save: {exc}") from exc
+        self._present_the_chip_the_save_needs(blocks)
         for address, data in blocks:
             self.machine.flash_restore(address, data)
         self.machine.flash_clear_dirty()
         return bool(blocks)
+
+    def _present_the_chip_the_save_needs(self, blocks: list[tuple[int, bytes]]) -> None:
+        """A save that sits past the end of the chip was made on a bigger one.
+
+        The ROM file keeps its own size when the save lives in a `.flash`, so at the next
+        power-on the file alone names the smaller chip. A game that asks the BIOS which
+        card it is on would then look for its save in the wrong place and find nothing.
+        Erased bytes prove nothing: that is what an absent save reads as too."""
+        end = max((address + len(data) - flash_file.CART_BASE for address, data in blocks
+                   if address < flash_file.CART_BASE + CART_CHIP_SIZE
+                   and data.strip(b"\xFF")), default=0)
+        if end <= self.machine.flash_capacity(0):
+            return
+        die = next((cap for cap in STANDARD_CHIPS if end <= cap), 0)
+        if die:
+            self.machine.set_flash_size(die)
+            self.machine.write(BIOS_FLASH_CARD_TYPE, bytes([flash_size_code(die)]))
 
     def commit_system_ram(self) -> bool:
         """The coin cell. Whatever the BIOS learnt -- your language, your colour theme --
@@ -638,9 +659,9 @@ class NativeSession:
     def _cart_windows(self) -> list[tuple[int, int]]:
         """(base, length) of each flash die, exactly as the core maps them.
 
-        ⚡ THE LENGTH IS THE CHIP'S, NOT THE FILE'S. `auto` presents an under-filled cart
-        as 16 Mbit because it has to guess -- but the cartridge then CORRECTS us, by the
-        block number it asks the BIOS for. Persisting at the guess writes the .ngc back
+        ⚡ THE LENGTH IS THE CHIP'S, NOT THE FILE'S. `auto` can only start from the file's
+        size -- but the cartridge then CORRECTS us, by the block number it asks the BIOS
+        for. Persisting at the guess writes the .ngc back
         padded out to a size the cart never had, and on the next load that padding reads
         as image: the correction is then refused (a chip is never smaller than its image)
         and every later save is ANDed into a slot nobody erased.

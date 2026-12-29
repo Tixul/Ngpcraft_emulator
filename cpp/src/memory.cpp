@@ -1235,7 +1235,13 @@ void Machine::flash_adopt_capacity_from_block(int chip, uint32_t block) {
      * not as ">= n-4", because a number ABOVE the presented map is the opposite case --
      * a card bigger than the one we are showing, which is exactly what must get through. */
     const uint32_t n = card_block_count(present);
-    if (block >= n - 4 && block < n) return;
+    if (block >= n - 4 && block < n) {
+        /* ...but say which card it is, like every other exit: a save state taken when the
+         * cart was presented at another size brings the OLD byte back with its RAM, and
+         * the BIOS would translate this very number with it. */
+        flash_present_as(chip, present);
+        return;
+    }
 
     uint32_t derived = 0;
     for (uint32_t cap : kCardCapacities) {
@@ -1244,7 +1250,12 @@ void Machine::flash_adopt_capacity_from_block(int chip, uint32_t block) {
         if (derived) return;                              /* two readings: no answer */
         derived = cap;
     }
-    if (derived) flash_present_as(chip, derived);
+    if (derived) { flash_present_as(chip, derived); return; }
+    /* Not a save block of any card, but past the end of this one: a 64 KiB block that only
+     * a bigger card has. Same address on all of them, so the address rule can place it. */
+    if (block >= n && block < card_block_count(kCartChipSize))
+        flash_adopt_capacity_from_save(chip, block * 0x10000 < kCartChipSize
+                                                 ? block * 0x10000 : kCartChipSize - 1);
 }
 
 /* The same question asked of an ADDRESS, for the homebrew that drives the chip itself and
@@ -1253,10 +1264,19 @@ void Machine::flash_adopt_capacity_from_block(int chip, uint32_t block) {
  * standard card, while the card we present puts it mid-chip, names the card.
  *
  * (This used to test `offset + 0x6000` exactly, which recognises only the second 8 KiB
- * block. Real games use the whole top: 0xF8000, 0xF9F00, 0xFBF00 are all in the corpus.) */
+ * block. Real games use the whole top: 0xF8000, 0xF9F00, 0xFBF00 are all in the corpus.)
+ *
+ * And an offset PAST THE END of the card we present proves the card is bigger, wherever it
+ * falls: take the smallest one that has the address. A front end can therefore start from
+ * the card the file's size names and be wrong safely -- the space above the image is
+ * erased 0xFF, so growing under a running game loses nothing. */
 void Machine::flash_adopt_capacity_from_save(int chip, uint32_t offset) {
     for (uint32_t cap : kCardCapacities)
         if (offset >= cap - 0x10000 && offset < cap) { flash_present_as(chip, cap); return; }
+    const uint32_t present = flash_presented_capacity(chip);
+    if (present == 0 || offset < present) return;
+    for (uint32_t cap : kCardCapacities)
+        if (offset < cap) { flash_present_as(chip, cap); return; }
 }
 
 /* Listen to the request a game makes of the BIOS, at the `swi 1` -- the last moment it is

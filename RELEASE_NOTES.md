@@ -1,52 +1,51 @@
-# NgpCraft Emulator - what's new since v4.0.3
+# NgpCraft Emulator - what's new since v4.0.4
 
-This version draws and times games closer to a real Neo Geo Pocket Color, from new
-measurements made on the console. Rewinding now shows the game going backwards, and the
-Nintendo Switch version picks up your game where you left it.
+**Critical update: please install it if you use any version from v4.0.1 to v4.0.4.** In those
+versions, Crush Roller can go black in the middle of a game, and loading a save state made with
+v3.9.1 or older can crash the game or switch the console off. Both are fixed here.
+
+This version also lets you set up your controller the way you want.
 
 ## Closer to the console
 
-- **Sprites disappear when the console would drop them** ("Character Over"). A program that
-  reads or writes video RAM too often while the picture is being drawn loses the last sprites
-  of its list on the next lines. The status bit at 0x8010 rises too. Homebrew that looked fine
-  here and flickered on the console now shows it. Commercial games are practically unaffected.
-- **A colour changed in the middle of a line now splits that line**: the old colour stays on
-  the left, the new one shows on the right. Gradients made line by line get the same small
-  step near the edge of the screen as on the hardware.
-- **Video RAM accesses take the time they take on the console**, including reads of the sprite
-  table and 32-bit accesses.
-- **Code running from RAM is timed much closer to the console**: jumps, reads, writes, the
-  stack, shifts and block copies.
-- **Micro-DMA transfers take their real time, when they happen.** Their cost used to pile up
-  and fall in one lump at the start of the vertical blank.
+- **Crush Roller no longer loses its sound, freezes or goes black** (issue 37). The game loads
+  its music while the sound processor is running, and the emulator let that processor run too
+  fast during the copy. It now pauses for as long as it does on a real console.
+- **Densetsu no Ogre Battle Gaiden keeps its music.** Depending on when you pressed a button,
+  the music could stop for good. Same cause, same fix.
+- **Copying data from the cartridge one byte at a time takes its real time.** It was slightly
+  too slow.
 
-## Desktop
+## Desktop: controllers
 
-- **Rewind shows the real pictures.** While you hold rewind, you see the game run backwards
-  instead of a still image.
-- **New setting: Rewind picture** (Settings, General): every frame, one frame in four, or a
-  still image. The last two are lighter for older PCs.
+- **Every controller button can be remapped** (Settings, Controls). Click a field, then press the
+  button, trigger or stick direction you want. "Restore controller defaults" brings back the
+  original layout.
+- **Rewind, fast-forward, save state and load state can be put on the controller.** They are
+  unassigned until you choose a button.
+- **Each player has their own controller and their own layout.** Xbox, PlayStation, Nintendo and
+  generic controllers are read on Windows, macOS and Linux. An unknown model works too: its
+  buttons are shown by number.
+- Controller support is still in beta. If yours does not behave as expected, please open an issue
+  with its model.
 
-## Nintendo Switch
+## Save states
 
-- **Your game resumes where you left it.** Going back to the library, then opening the game
-  again, no longer starts it from the beginning. To start over, use Restart the game in the
-  game menu.
-- **Protection against crashes.** If an error happens, the game is saved and closed, and you go
-  back to the library with a message. If memory runs out, only the rewind is turned off.
-- **The log of the previous run is kept** as `ngpcraft.previous.log`, to help find the cause of
-  a crash.
+- **States made with v3.9.1 or older work again.** Since v4.0.1, loading one could switch the
+  console off or crash the game. They now resume where you left them. If you kept old states
+  that had stopped working, try them again.
+- A state must be loaded with the BIOS it was made with (official or built-in).
 
-## Nintendo Switch and RetroArch
+## Desktop: cartridge saves
 
-- **No more false "main battery" warning** the first time a game starts through an official BIOS.
-- **The colours chosen in the BIOS for monochrome games** are now used when a game starts
-  directly, without the BIOS screens.
+- **The "auto" flash size now follows the size of the game file**: a 512 KB, 1 MB or 2 MB game
+  gets a chip of that size, as in a real cartridge. It used to be 2 MB for everyone. A game that
+  writes past that size still works: the chip grows by itself. Your existing saves are kept, and
+  you no longer need to choose a size by hand.
 
 ## Good to know
 
 - **Online play**: both players need this version. A different version is refused, with a
   message that says so.
-- **Save states** made with v4.0.3 still load.
-- **Android (1.6) and RetroArch** get the same emulation fixes. On Android, both devices need the
-  same version to play together.
+- **Save states** made with v4.0.4 still load.
+- **Android, Nintendo Switch and RetroArch** get the same fixes.

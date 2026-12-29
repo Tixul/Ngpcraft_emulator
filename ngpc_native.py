@@ -112,6 +112,10 @@ def load_state(machine: native.NativeMachine, path: Path) -> None:
     if aux_len:
         machine.set_aux_state(
             native.AuxState.from_buffer_copy(body[cpu_len:cpu_len + aux_len]))
+    else:                           # v1: no such block, so nothing says the state is old
+        aux = machine.aux_state()
+        aux.wd_vint = 0             # "older than the watchdog": see ngpc_set_aux_state
+        machine.set_aux_state(aux)
     # ...and the cable after the image for the same shape of reason: SC0MOD/BR0CR live
     # in the image and decide how fast a byte shifts.
     if link_len:

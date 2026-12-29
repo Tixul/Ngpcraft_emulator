@@ -382,10 +382,10 @@ static bool exec_source(Machine& m, ngpc_record_t* rec, uint32_t pc,
         do {
             const uint32_t src = c.regs[mm] & kAddrMask;
             const uint32_t v   = load_sized(m, src, sz);
-            /* ⚡ Lire la SOURCE en cartouche coute 2 cy par octet (bus 8 bits) -- voir
+            /* ⚡ `ldirw` : lire la SOURCE en cartouche coute 2 cy par octet (bus 8 bits) -- voir
              * `block_cart_src_per_byte`. Compte ici et ajoute au total EN CYCLES : le
              * bus est tenu par le transfert, il n'y a pas de prefetch pour l'absorber. */
-            if (m.block_cart_src_per_byte &&
+            if (sz && m.block_cart_src_per_byte &&   /* forme MOT seule : voir machine.hpp */
                 ((src >= 0x200000u && src <= 0x3FFFFFu) ||
                  (src >= 0x800000u && src <= 0x9FFFFFu)))
                 cart_src_extra += nb * m.block_cart_src_per_byte;
