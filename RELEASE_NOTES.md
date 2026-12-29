@@ -48,4 +48,4 @@ This version also lets you set up your controller the way you want.
 - **Online play**: both players need this version. A different version is refused, with a
   message that says so.
 - **Save states** made with v4.0.4 still load.
-- **Android, Nintendo Switch and RetroArch** get the same fixes.
+- **Android (1.7), Nintendo Switch and RetroArch** get the same fixes.

@@ -7,7 +7,8 @@
 #
 # Triggers:
 #   * push of a tag like v2.1  -> builds AND attaches the three artefacts, plus the
-#     Nintendo Switch homebrew (ngpcraft.nro, job `switch`), to a GitHub Release
+#     Nintendo Switch homebrew (ngpcraft.nro, job `switch`) and the signed Android APK
+#     kept in android/app-release.apk, to a GitHub Release
 #   * push to main             -> the same build and tests, NO release. A breakage
 #     shows up on the push, not on release day: tag only a commit whose build is green.
 #   * the "Run workflow" button -> builds and uploads artefacts you can download
@@ -188,16 +189,15 @@ jobs:
           retention-days: 14      # every push to main uploads too; keep the storage small
 
   # The Nintendo Switch homebrew (switch/README.md): devkitPro's own image already
-  # holds the Switch toolchain and libnx; the SDL2 libraries come from its pacman.
+  # holds the Switch toolchain, libnx and the SDL2 libraries. Nothing is fetched with
+  # dkp-pacman: pkg.devkitpro.org answers 403 to GitHub's machines at times. The image is
+  # pinned to a date, so a new one cannot change the build behind our back.
   # Same core sources as the other builds, so it runs on every push too.
   switch:
     runs-on: ubuntu-latest
-    container: devkitpro/devkita64:latest
+    container: devkitpro/devkita64:20260219
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install the Switch SDL2 libraries
-        run: dkp-pacman -Syu --noconfirm --needed switch-sdl2 switch-sdl2_ttf switch-sdl2_image
 
       - name: Build ngpcraft.nro
         run: |
@@ -212,9 +212,10 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # On a tag, gather the three archives and the Switch .nro into one GitHub Release.
+  # On a tag, gather the three archives, the Switch .nro and the APK into one GitHub Release.
+  # The APK is not built here: it is the file android/app-release.apk of the tagged commit.
   # `merge-multiple` drops them all straight into artifacts/ (no per-artifact
-  # subfolders), so the release attaches exactly those four files and nothing else.
+  # subfolders), so the release attaches exactly those four files and the APK.
   release:
     needs: [build, switch]
     if: startsWith(github.ref, 'refs/tags/')
@@ -225,7 +226,9 @@ jobs:
       # up at once). Write the notes BEFORE tagging.
       - uses: actions/checkout@v4
         with:
-          sparse-checkout: RELEASE_NOTES.md
+          sparse-checkout: |
+            /RELEASE_NOTES.md
+            /android/app-release.apk
           sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@v4
         with:
@@ -234,6 +237,9 @@ jobs:
       - name: Publish the release
         uses: softprops/action-gh-release@v2
         with:
-          files: artifacts/*
+          files: |
+            artifacts/*
+            android/app-release.apk
+          fail_on_unmatched_files: true
           body_path: RELEASE_NOTES.md
           generate_release_notes: true

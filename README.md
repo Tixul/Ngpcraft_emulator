@@ -30,10 +30,10 @@ line counter. Each correction comes with a test that fails on the old behaviour
 | --- | --- |
 | Desktop | Python/Qt application described below; standalone builds in [Releases](https://github.com/Tixul/Ngpcraft_emulator/releases). |
 | Libretro 0.4 | [RetroArch core](libretro/README.md), with sources and a [Windows x64 prebuilt](libretro/prebuilt/windows-x86_64/). Compiles the same `cpp/` sources and `hle_bios/` firmware as the desktop. Supports **RetroAchievements** (existing Neo Geo Pocket sets) and cheats. |
-| Android 1.6 | [Native Android application](android/README.md), Android 7.0+, universal signed APK. Can be launched from frontends such as ES-DE and Daijishō. Prepared for manual publication in Releases. |
+| Android 1.7 | [Native Android application](android/README.md), Android 7.0+, universal signed APK. Can be launched from frontends such as ES-DE and Daijishō. Attached to each release. |
 | Nintendo Switch 0.1 | [Native homebrew application](switch/README.md) (`.nro`) for a Switch running custom firmware, **without RetroArch**. Built from source with devkitPro; see [switch/README.md](switch/README.md). |
 
-Android sources are maintained separately; this repository contains its installation notes, while APKs are distributed as release assets. Android and Libretro use the same emulation core and clean-room HLE BIOS as the desktop.
+Android sources are maintained separately; this repository contains its installation notes and the current signed APK, attached to every release. Android and Libretro use the same emulation core and clean-room HLE BIOS as the desktop.
 
 **Nintendo Switch.** The Switch version is a small SDL2 + libnx shell that compiles the libretro core's source (`libretro/libretro/libretro.cpp`) directly. Saves, save states, hardware timing and the link cable therefore behave as in the libretro core. Its interface follows the desktop's: the same dark theme, a library with auto-rendered covers, favourites and sorting, a Resume page and a Settings page. It also has:
 
